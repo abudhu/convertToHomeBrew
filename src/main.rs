@@ -143,12 +143,12 @@ fn run_scan_only() -> Result<()> {
         if let Some(bid) = &app_bid {
             if let Some(tokens) = index.by_bundle_id.get(bid) {
                 if let Some(t) = tokens.iter().find(|t| installed.contains(t.as_str())) {
-                    brew = BrewMatch::AlreadyManaged(make_scan_match(&index, t, Confidence::Verified));
-                } else if tokens.len() == 1 {
-                    brew = BrewMatch::Available(make_scan_match(&index, &tokens[0], Confidence::Verified));
+                    brew = BrewMatch::AlreadyManaged(make_scan_match(&index, t, Confidence::Verified, &[]));
+                } else if let Some((primary, alts)) = pick_canonical_scan(tokens) {
+                    brew = BrewMatch::Available(make_scan_match(&index, &primary, Confidence::Verified, &alts));
                 } else {
                     brew = BrewMatch::Multiple(
-                        tokens.iter().map(|t| make_scan_match(&index, t, Confidence::Verified)).collect(),
+                        tokens.iter().map(|t| make_scan_match(&index, t, Confidence::Verified, &[])).collect(),
                     );
                 }
             }
@@ -162,7 +162,7 @@ fn run_scan_only() -> Result<()> {
             }
             if !tokens.is_empty() {
                 if let Some(t) = tokens.iter().find(|t| installed.contains(t.as_str())) {
-                    brew = BrewMatch::AlreadyManaged(make_scan_match(&index, t, Confidence::Verified));
+                    brew = BrewMatch::AlreadyManaged(make_scan_match(&index, t, Confidence::Verified, &[]));
                 } else {
                     let scored: Vec<crate::app::MatchInfo> = tokens
                         .iter()
@@ -176,6 +176,7 @@ fn run_scan_only() -> Result<()> {
                                 homepage: info.homepage.clone(),
                                 desc: info.desc.clone(),
                                 cask_bundle_ids: info.bundle_ids.clone(),
+                                alternatives: Vec::new(),
                             }
                         })
                         .collect();
@@ -185,7 +186,13 @@ fn run_scan_only() -> Result<()> {
                     } else if plausible.len() == 1 {
                         BrewMatch::Available(plausible.into_iter().next().unwrap())
                     } else {
-                        BrewMatch::Multiple(plausible)
+                        let plausible_tokens: Vec<String> = plausible.iter().map(|m| m.token.clone()).collect();
+                        if let Some((primary, alts)) = pick_canonical_scan(&plausible_tokens) {
+                            let primary_info = plausible.iter().find(|m| m.token == primary).cloned().unwrap();
+                            BrewMatch::Available(crate::app::MatchInfo { alternatives: alts, ..primary_info })
+                        } else {
+                            BrewMatch::Multiple(plausible)
+                        }
                     };
                 }
             }
@@ -232,7 +239,12 @@ fn run_scan_only() -> Result<()> {
                     Confidence::Unverified => "? unverified",
                     Confidence::Conflicting => "⚠ wrong    ",
                 };
-                format!("{icon} → brew install --cask {}", mi.token)
+                let alt = if mi.alternatives.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (+ alt: {})", mi.alternatives.join(", "))
+                };
+                format!("{icon} → brew install --cask {}{}", mi.token, alt)
             }
             BrewMatch::AlreadyManaged(mi) => format!("⌂ already managed ({})", mi.token),
             BrewMatch::Multiple(ms) => {
@@ -256,7 +268,7 @@ fn run_scan_only() -> Result<()> {
     Ok(())
 }
 
-fn make_scan_match(index: &brew::CaskIndex, token: &str, confidence: crate::app::Confidence) -> crate::app::MatchInfo {
+fn make_scan_match(index: &brew::CaskIndex, token: &str, confidence: crate::app::Confidence, alternatives: &[String]) -> crate::app::MatchInfo {
     let info = &index.by_token[token];
     crate::app::MatchInfo {
         token: info.token.clone(),
@@ -265,7 +277,24 @@ fn make_scan_match(index: &brew::CaskIndex, token: &str, confidence: crate::app:
         homepage: info.homepage.clone(),
         desc: info.desc.clone(),
         cask_bundle_ids: info.bundle_ids.clone(),
+        alternatives: alternatives.to_vec(),
     }
+}
+
+fn pick_canonical_scan(tokens: &[String]) -> Option<(String, Vec<String>)> {
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens.len() == 1 {
+        return Some((tokens[0].clone(), Vec::new()));
+    }
+    let unsuffixed: Vec<&String> = tokens.iter().filter(|t| !t.contains('@')).collect();
+    if unsuffixed.len() != 1 {
+        return None;
+    }
+    let primary = unsuffixed[0].clone();
+    let alts: Vec<String> = tokens.iter().filter(|t| **t != primary).cloned().collect();
+    Some((primary, alts))
 }
 
 fn score_match_scan(app_bid: Option<&str>, info: &brew::CaskInfo) -> crate::app::Confidence {

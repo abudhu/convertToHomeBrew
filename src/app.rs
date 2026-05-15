@@ -43,6 +43,10 @@ pub struct MatchInfo {
     pub homepage: Option<String>,
     pub desc: Option<String>,
     pub cask_bundle_ids: Vec<String>,
+    /// Other casks that ALSO match this app (e.g. release-channel variants like
+    /// `ghostty@tip` when the primary is `ghostty`). Each is a separate cask
+    /// the user could install instead of the primary.
+    pub alternatives: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -442,17 +446,20 @@ fn load_apps(tx: Sender<WorkerMessage>) {
             if let Some(tokens) = index.by_bundle_id.get(bid) {
                 if let Some(t) = tokens.iter().find(|t| already_managed.contains(t.as_str())) {
                     brew = BrewMatch::AlreadyManaged(make_match(
-                        &index, t, Confidence::Verified,
+                        &index, t, Confidence::Verified, &[],
                     ));
-                } else if tokens.len() == 1 {
+                } else if let Some((primary, alts)) = pick_canonical(tokens) {
                     brew = BrewMatch::Available(make_match(
-                        &index, &tokens[0], Confidence::Verified,
+                        &index,
+                        &primary,
+                        Confidence::Verified,
+                        &alts,
                     ));
                 } else {
                     brew = BrewMatch::Multiple(
                         tokens
                             .iter()
-                            .map(|t| make_match(&index, t, Confidence::Verified))
+                            .map(|t| make_match(&index, t, Confidence::Verified, &[]))
                             .collect(),
                     );
                 }
@@ -477,7 +484,7 @@ fn load_apps(tx: Sender<WorkerMessage>) {
             if !tokens.is_empty() {
                 if let Some(t) = tokens.iter().find(|t| already_managed.contains(t.as_str())) {
                     brew = BrewMatch::AlreadyManaged(make_match(
-                        &index, t, Confidence::Verified,
+                        &index, t, Confidence::Verified, &[],
                     ));
                 } else {
                     let scored: Vec<MatchInfo> = tokens
@@ -485,21 +492,36 @@ fn load_apps(tx: Sender<WorkerMessage>) {
                         .map(|t| {
                             let info = &index.by_token[t];
                             let conf = score_match(app_bid.as_deref(), info);
-                            make_match_with(info, conf)
+                            make_match_with(info, conf, &[])
                         })
                         .collect();
 
-                    let plausible: Vec<&MatchInfo> = scored
+                    let plausible: Vec<MatchInfo> = scored
                         .iter()
                         .filter(|m| m.confidence != Confidence::Conflicting)
+                        .cloned()
                         .collect();
 
                     brew = if plausible.is_empty() {
-                        BrewMatch::Conflicting(scored.clone())
+                        BrewMatch::Conflicting(scored)
                     } else if plausible.len() == 1 {
-                        BrewMatch::Available(plausible[0].clone())
+                        BrewMatch::Available(plausible.into_iter().next().unwrap())
                     } else {
-                        BrewMatch::Multiple(plausible.into_iter().cloned().collect())
+                        let plausible_tokens: Vec<String> =
+                            plausible.iter().map(|m| m.token.clone()).collect();
+                        if let Some((primary, alts)) = pick_canonical(&plausible_tokens) {
+                            let primary_info = plausible
+                                .iter()
+                                .find(|m| m.token == primary)
+                                .cloned()
+                                .unwrap();
+                            BrewMatch::Available(MatchInfo {
+                                alternatives: alts,
+                                ..primary_info
+                            })
+                        } else {
+                            BrewMatch::Multiple(plausible)
+                        }
                     };
                 }
             }
@@ -540,12 +562,21 @@ fn load_apps(tx: Sender<WorkerMessage>) {
     let _ = tx.send(WorkerMessage::LoadComplete(entries));
 }
 
-fn make_match(index: &brew::CaskIndex, token: &str, confidence: Confidence) -> MatchInfo {
+fn make_match(
+    index: &brew::CaskIndex,
+    token: &str,
+    confidence: Confidence,
+    alternatives: &[String],
+) -> MatchInfo {
     let info = &index.by_token[token];
-    make_match_with(info, confidence)
+    make_match_with(info, confidence, alternatives)
 }
 
-fn make_match_with(info: &brew::CaskInfo, confidence: Confidence) -> MatchInfo {
+fn make_match_with(
+    info: &brew::CaskInfo,
+    confidence: Confidence,
+    alternatives: &[String],
+) -> MatchInfo {
     MatchInfo {
         token: info.token.clone(),
         confidence,
@@ -553,6 +584,75 @@ fn make_match_with(info: &brew::CaskInfo, confidence: Confidence) -> MatchInfo {
         homepage: info.homepage.clone(),
         desc: info.desc.clone(),
         cask_bundle_ids: info.bundle_ids.clone(),
+        alternatives: alternatives.to_vec(),
+    }
+}
+
+/// When several casks all match an app (typically because they're release-channel
+/// variants of the same product — e.g. `ghostty` (stable) + `ghostty@tip` (nightly)),
+/// pick the canonical one and return the rest as alternatives.
+///
+/// Returns `Some((primary, alternatives))` when:
+///  - there's only one token (trivial case)
+///  - exactly one token has no `@` suffix (treated as canonical/stable)
+///
+/// Returns `None` only when the situation is genuinely ambiguous (zero or
+/// multiple non-suffixed tokens), in which case the caller should fall back
+/// to `BrewMatch::Multiple`.
+fn pick_canonical(tokens: &[String]) -> Option<(String, Vec<String>)> {
+    if tokens.is_empty() {
+        return None;
+    }
+    if tokens.len() == 1 {
+        return Some((tokens[0].clone(), Vec::new()));
+    }
+    let unsuffixed: Vec<&String> = tokens.iter().filter(|t| !t.contains('@')).collect();
+    if unsuffixed.len() != 1 {
+        return None;
+    }
+    let primary = unsuffixed[0].clone();
+    let alts: Vec<String> = tokens
+        .iter()
+        .filter(|t| **t != primary)
+        .cloned()
+        .collect();
+    Some((primary, alts))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_canonical_single() {
+        let tokens = vec!["bloom".to_string()];
+        assert_eq!(
+            pick_canonical(&tokens),
+            Some(("bloom".to_string(), vec![]))
+        );
+    }
+
+    #[test]
+    fn pick_canonical_release_channel_variants() {
+        let tokens = vec!["ghostty".to_string(), "ghostty@tip".to_string()];
+        assert_eq!(
+            pick_canonical(&tokens),
+            Some(("ghostty".to_string(), vec!["ghostty@tip".to_string()]))
+        );
+    }
+
+    #[test]
+    fn pick_canonical_genuinely_ambiguous() {
+        // Two unsuffixed tokens → really ambiguous, can't auto-pick
+        let tokens = vec!["foo".to_string(), "bar".to_string()];
+        assert_eq!(pick_canonical(&tokens), None);
+    }
+
+    #[test]
+    fn pick_canonical_only_suffixed() {
+        // Both have @-suffix, no obvious canonical
+        let tokens = vec!["foo@beta".to_string(), "foo@nightly".to_string()];
+        assert_eq!(pick_canonical(&tokens), None);
     }
 }
 

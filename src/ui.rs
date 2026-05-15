@@ -252,14 +252,21 @@ fn brew_badge(m: &MatchInfo, _detail: bool) -> Line<'static> {
         Confidence::Unverified => "unverified",
         Confidence::Conflicting => "wrong",
     };
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(format!("{icon} "), Style::default().fg(color).bold()),
         Span::styled(m.token.clone(), Style::default().fg(color).bold()),
         Span::styled(
             format!("  ({label})"),
             Style::default().fg(Color::DarkGray),
         ),
-    ])
+    ];
+    if !m.alternatives.is_empty() {
+        spans.push(Span::styled(
+            format!("  +{}", m.alternatives.len()),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn render_job_status(status: &JobStatus, detail: Option<&str>) -> Line<'static> {
@@ -640,6 +647,16 @@ fn render_details_modal(f: &mut Frame, area: Rect, state: &AppState) {
                 ));
             }
             lines.push(label("    cmd:", &format!("brew install --cask {}", m.token)));
+            if !m.alternatives.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(label("    alts:", "(release-channel variants of the same product)"));
+                for alt in &m.alternatives {
+                    lines.push(label(
+                        "       →",
+                        &format!("brew install --cask {alt}"),
+                    ));
+                }
+            }
             lines.push(Line::from(""));
         }
     }

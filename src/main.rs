@@ -105,84 +105,200 @@ fn print_help() {
 }
 
 fn run_scan_only() -> Result<()> {
-    use crate::app::BrewMatch;
+    use crate::app::{BrewMatch, Confidence};
     use std::collections::HashSet;
 
     eprintln!("Fetching cask catalog…");
-    let casks = brew::fetch_casks().context("fetching cask catalog")?;
+    let mut casks = brew::fetch_casks().context("fetching cask catalog")?;
+    eprintln!("Reading details of locally-installed casks…");
+    let installed_details = brew::fetch_installed_cask_details();
+    brew::merge_casks(&mut casks, installed_details);
     eprintln!("Indexed {} casks. Scanning /Applications…", casks.len());
     let installed: HashSet<String> = brew::installed_casks().into_iter().collect();
     let index = brew::build_index(&casks);
     let raw = scanner::scan_applications();
 
-    let mut available = 0usize;
+    let mut verified = 0usize;
+    let mut likely = 0usize;
+    let mut unverified = 0usize;
+    let mut conflicting = 0usize;
     let mut managed = 0usize;
     let mut multiple = 0usize;
     let mut none = 0usize;
 
     println!("\nApps in /Applications matched against Homebrew casks:\n");
-    let mut rows: Vec<(String, BrewMatch)> = Vec::new();
+    let mut rows: Vec<(String, Option<String>, BrewMatch)> = Vec::new();
     for app in &raw {
+        let app_bid = app.bundle_id.as_deref().map(str::to_lowercase);
         let lower_filename = app.filename.to_lowercase();
         let lower_name = app
             .display_name
             .as_deref()
             .map(str::to_lowercase)
             .unwrap_or_default();
-        let mut tokens = index
-            .by_app_filename
-            .get(&lower_filename)
-            .cloned()
-            .unwrap_or_default();
-        if tokens.is_empty() && !lower_name.is_empty() {
-            tokens = index
-                .by_display_name
-                .get(&lower_name)
-                .cloned()
-                .unwrap_or_default();
+
+        let mut brew = BrewMatch::NotInBrew;
+
+        // Stage 1: bundle ID
+        if let Some(bid) = &app_bid {
+            if let Some(tokens) = index.by_bundle_id.get(bid) {
+                if let Some(t) = tokens.iter().find(|t| installed.contains(t.as_str())) {
+                    brew = BrewMatch::AlreadyManaged(make_scan_match(&index, t, Confidence::Verified));
+                } else if tokens.len() == 1 {
+                    brew = BrewMatch::Available(make_scan_match(&index, &tokens[0], Confidence::Verified));
+                } else {
+                    brew = BrewMatch::Multiple(
+                        tokens.iter().map(|t| make_scan_match(&index, t, Confidence::Verified)).collect(),
+                    );
+                }
+            }
         }
-        let m = if tokens.is_empty() {
-            none += 1;
-            BrewMatch::NotInBrew
-        } else if let Some(t) = tokens.iter().find(|t| installed.contains(t.as_str())) {
-            managed += 1;
-            BrewMatch::AlreadyManaged(t.clone())
-        } else if tokens.len() == 1 {
-            available += 1;
-            BrewMatch::Available(tokens.into_iter().next().unwrap())
-        } else {
-            multiple += 1;
-            BrewMatch::Multiple(tokens)
-        };
-        let display = app
-            .display_name
-            .clone()
-            .unwrap_or_else(|| app.filename.trim_end_matches(".app").to_string());
-        rows.push((display, m));
+
+        // Stage 2: filename
+        if matches!(brew, BrewMatch::NotInBrew) {
+            let mut tokens = index.by_app_filename.get(&lower_filename).cloned().unwrap_or_default();
+            if tokens.is_empty() && !lower_name.is_empty() {
+                tokens = index.by_display_name.get(&lower_name).cloned().unwrap_or_default();
+            }
+            if !tokens.is_empty() {
+                if let Some(t) = tokens.iter().find(|t| installed.contains(t.as_str())) {
+                    brew = BrewMatch::AlreadyManaged(make_scan_match(&index, t, Confidence::Verified));
+                } else {
+                    let scored: Vec<crate::app::MatchInfo> = tokens
+                        .iter()
+                        .map(|t| {
+                            let info = &index.by_token[t];
+                            let conf = score_match_scan(app_bid.as_deref(), info);
+                            crate::app::MatchInfo {
+                                token: info.token.clone(),
+                                confidence: conf,
+                                display_name: info.display_names.first().cloned(),
+                                homepage: info.homepage.clone(),
+                                desc: info.desc.clone(),
+                                cask_bundle_ids: info.bundle_ids.clone(),
+                            }
+                        })
+                        .collect();
+                    let plausible: Vec<_> = scored.iter().filter(|m| m.confidence != Confidence::Conflicting).cloned().collect();
+                    brew = if plausible.is_empty() {
+                        BrewMatch::Conflicting(scored)
+                    } else if plausible.len() == 1 {
+                        BrewMatch::Available(plausible.into_iter().next().unwrap())
+                    } else {
+                        BrewMatch::Multiple(plausible)
+                    };
+                }
+            }
+        }
+
+        match &brew {
+            BrewMatch::Available(m) => match m.confidence {
+                Confidence::Verified => verified += 1,
+                Confidence::Likely => likely += 1,
+                Confidence::Unverified => unverified += 1,
+                Confidence::Conflicting => conflicting += 1,
+            },
+            BrewMatch::AlreadyManaged(_) => managed += 1,
+            BrewMatch::Multiple(_) => multiple += 1,
+            BrewMatch::Conflicting(_) => conflicting += 1,
+            BrewMatch::NotInBrew => none += 1,
+        }
+
+        let display = app.display_name.clone().unwrap_or_else(|| app.filename.trim_end_matches(".app").to_string());
+        rows.push((display, app.bundle_id.clone(), brew));
     }
     rows.sort_by(|a, b| {
         let order = |m: &BrewMatch| match m {
-            BrewMatch::Available(_) => 0,
-            BrewMatch::Multiple(_) => 1,
-            BrewMatch::AlreadyManaged(_) => 2,
-            BrewMatch::NotInBrew => 3,
+            BrewMatch::Available(mi) => match mi.confidence {
+                Confidence::Verified => 0,
+                Confidence::Likely => 1,
+                Confidence::Unverified => 2,
+                Confidence::Conflicting => 3,
+            },
+            BrewMatch::Multiple(_) => 4,
+            BrewMatch::Conflicting(_) => 5,
+            BrewMatch::AlreadyManaged(_) => 6,
+            BrewMatch::NotInBrew => 7,
         };
-        order(&a.1).cmp(&order(&b.1)).then_with(|| a.0.cmp(&b.0))
+        order(&a.2).cmp(&order(&b.2)).then_with(|| a.0.cmp(&b.0))
     });
-    for (name, m) in &rows {
+    for (name, bid, m) in &rows {
+        let bid_show = bid.as_deref().unwrap_or("?");
         let badge = match m {
-            BrewMatch::Available(t) => format!("✓ available  → brew install --cask {t}"),
-            BrewMatch::AlreadyManaged(t) => format!("⌂ already managed ({t})"),
-            BrewMatch::Multiple(toks) => format!("? ambiguous: {}", toks.join(", ")),
+            BrewMatch::Available(mi) => {
+                let icon = match mi.confidence {
+                    Confidence::Verified => "✓ verified ",
+                    Confidence::Likely => "≈ likely   ",
+                    Confidence::Unverified => "? unverified",
+                    Confidence::Conflicting => "⚠ wrong    ",
+                };
+                format!("{icon} → brew install --cask {}", mi.token)
+            }
+            BrewMatch::AlreadyManaged(mi) => format!("⌂ already managed ({})", mi.token),
+            BrewMatch::Multiple(ms) => {
+                let toks: Vec<String> = ms.iter().map(|m| m.token.clone()).collect();
+                format!("? ambiguous: {}", toks.join(", "))
+            }
+            BrewMatch::Conflicting(ms) => format!(
+                "⚠ NOT replaceable: filename matches '{}' but bundle IDs disagree",
+                ms[0].token
+            ),
             BrewMatch::NotInBrew => "—".to_string(),
         };
-        println!("  {:<40}  {}", trunc(name, 38), badge);
+        println!("  {:<35}  {:<35}  {}", trunc(name, 33), trunc(bid_show, 33), badge);
     }
     println!(
-        "\nSummary: {available} replaceable, {managed} already managed, {multiple} ambiguous, {none} not in brew (total {} apps)",
+        "\nSummary: {verified} verified, {likely} likely, {unverified} unverified, \
+         {conflicting} conflicting (skipped), {multiple} ambiguous, {managed} already managed, \
+         {none} not in brew (total {} apps)",
         rows.len()
     );
     Ok(())
+}
+
+fn make_scan_match(index: &brew::CaskIndex, token: &str, confidence: crate::app::Confidence) -> crate::app::MatchInfo {
+    let info = &index.by_token[token];
+    crate::app::MatchInfo {
+        token: info.token.clone(),
+        confidence,
+        display_name: info.display_names.first().cloned(),
+        homepage: info.homepage.clone(),
+        desc: info.desc.clone(),
+        cask_bundle_ids: info.bundle_ids.clone(),
+    }
+}
+
+fn score_match_scan(app_bid: Option<&str>, info: &brew::CaskInfo) -> crate::app::Confidence {
+    use crate::app::Confidence;
+    let cask_bids: Vec<String> = info.bundle_ids.iter().map(|s| s.to_lowercase()).collect();
+    if let Some(bid) = app_bid {
+        if cask_bids.iter().any(|cb| {
+            cb == bid || {
+                let a: Vec<&str> = bid.split('.').collect();
+                let b: Vec<&str> = cb.split('.').collect();
+                let common = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+                common >= 3 && (common == a.len() || common == b.len())
+            }
+        }) {
+            return Confidence::Verified;
+        }
+    }
+    if cask_bids.is_empty() {
+        return Confidence::Unverified;
+    }
+    if let Some(bid) = app_bid {
+        if let Some(home) = &info.homepage {
+            let parts: Vec<&str> = bid.split('.').collect();
+            if parts.len() >= 2 {
+                let domain = format!("{}.{}", parts[1], parts[0]);
+                if home.to_lowercase().contains(&domain) {
+                    return Confidence::Likely;
+                }
+            }
+        }
+        return Confidence::Conflicting;
+    }
+    Confidence::Unverified
 }
 
 fn trunc(s: &str, max: usize) -> String {

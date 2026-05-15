@@ -60,6 +60,7 @@ cthb
 | `Home/End` | Top / bottom |
 | `Space` or `Enter` | Toggle selection |
 | `a` / `n` | Select all / none |
+| `d` | Show full details for the highlighted app (cask homepage, description, bundle IDs) |
 | `f` | Toggle filter (replaceable only ↔ all) |
 | `b` | Toggle prefs backup |
 | `z` | Toggle backup zipping |
@@ -70,12 +71,26 @@ cthb
 
 ### Status icons
 
-| Icon | Meaning |
-|---|---|
-| `✓ <token>` | Available as a Homebrew cask (replaceable) |
+| Icon | Confidence | Meaning |
+|---|---|---|
+| `✓ <token>` | **Verified** | Local app's bundle ID matches one extracted from the cask's uninstall/zap stanzas. Safe to replace. |
+| `≈ <token>` | **Likely** | No bundle-ID match, but the cask's homepage domain agrees with the app's vendor (e.g. `com.foo.*` ↔ `foo.com`). |
+| `? <token>` | **Unverified** | Filename matches; cask exposes no bundle IDs to verify. Sanity-check before replacing. |
+| `⚠ <token>` | **Conflicting** | Filename matches but the cask's bundle IDs disagree with the local app's. **Not auto-selectable** — almost certainly the wrong cask. |
 | `⌂ <token>` | Already managed by Homebrew |
 | `? N matches` | Multiple casks match (skipped — install manually) |
 | `—` | Not in Homebrew |
+
+### Why bundle-ID verification matters
+
+Apps with the same `.app` filename can come from completely different vendors. Real example:
+
+- **You install Microsoft Copilot** → `Copilot.app`, bundle ID `com.microsoft.copilot-mac`
+- **The Homebrew cask `copilot-money`** also installs a `Copilot.app` — but it's a personal-finance app, bundle ID `com.copilot.money`
+
+A naive filename matcher would happily suggest `brew install --cask copilot-money` to "replace" Microsoft Copilot. `cthb` extracts bundle IDs from the cask's `uninstall.quit`, `uninstall.pkgutil`, and `zap.trash` stanzas, compares them to the local app's `CFBundleIdentifier`, and refuses to suggest a swap when they disagree.
+
+It also fetches metadata for **locally-installed casks** via `brew info --json=v2 --installed --cask`, so casks missing from the public `formulae.brew.sh` API still register as "already managed".
 
 ## Architecture
 

@@ -18,11 +18,39 @@ pub enum Screen {
     Done,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confidence {
+    /// Local app's CFBundleIdentifier matches a bundle ID extracted from the cask
+    /// (from uninstall.quit, zap.trash paths, etc.). Highest trust.
+    Verified,
+    /// Filename matches AND the cask's homepage domain matches the app's bundle-ID vendor.
+    /// Strong but not perfect.
+    Likely,
+    /// Filename matches, but the cask exposed no bundle IDs we could verify against.
+    /// Could still be correct, but user should sanity-check.
+    Unverified,
+    /// Filename matches but the cask DOES expose bundle IDs and they DISAGREE with the
+    /// local app's bundle ID. Almost certainly the WRONG cask.
+    Conflicting,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct MatchInfo {
+    pub token: String,
+    pub confidence: Confidence,
+    pub display_name: Option<String>,
+    pub homepage: Option<String>,
+    pub desc: Option<String>,
+    pub cask_bundle_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 pub enum BrewMatch {
-    Available(String),
-    Multiple(Vec<String>),
-    AlreadyManaged(String),
+    Available(MatchInfo),
+    Multiple(Vec<MatchInfo>),
+    Conflicting(Vec<MatchInfo>),
+    AlreadyManaged(MatchInfo),
     NotInBrew,
 }
 
@@ -54,14 +82,31 @@ pub struct AppEntry {
 impl AppEntry {
     pub fn cask_token(&self) -> Option<&str> {
         match &self.brew {
-            BrewMatch::Available(t) => Some(t.as_str()),
-            BrewMatch::AlreadyManaged(t) => Some(t.as_str()),
-            BrewMatch::Multiple(_) | BrewMatch::NotInBrew => None,
+            BrewMatch::Available(m) => Some(m.token.as_str()),
+            BrewMatch::AlreadyManaged(m) => Some(m.token.as_str()),
+            BrewMatch::Multiple(_) | BrewMatch::Conflicting(_) | BrewMatch::NotInBrew => None,
         }
     }
 
+    /// True if user can select this app for replacement without warnings.
+    /// Conflicting matches are intentionally NOT replaceable.
     pub fn replaceable(&self) -> bool {
-        matches!(self.brew, BrewMatch::Available(_))
+        match &self.brew {
+            BrewMatch::Available(m) => !matches!(m.confidence, Confidence::Conflicting),
+            _ => false,
+        }
+    }
+
+    /// True if this match needs explicit user confirmation due to lower confidence.
+    #[allow(dead_code)]
+    pub fn needs_review(&self) -> bool {
+        match &self.brew {
+            BrewMatch::Available(m) => matches!(
+                m.confidence,
+                Confidence::Likely | Confidence::Unverified
+            ),
+            _ => false,
+        }
     }
 }
 
@@ -112,6 +157,7 @@ pub struct AppState {
     pub loading_message: String,
     pub error: Option<String>,
     pub help_visible: bool,
+    pub details_visible: bool,
     pub backup_archive: Option<PathBuf>,
     pub running_index: Option<usize>,
 
@@ -130,6 +176,7 @@ impl AppState {
             loading_message: "Initialising…".to_string(),
             error: None,
             help_visible: false,
+            details_visible: false,
             backup_archive: None,
             running_index: None,
             rx: None,
@@ -345,6 +392,12 @@ fn load_apps(tx: Sender<WorkerMessage>) {
             return;
         }
     };
+    let _ = tx.send(WorkerMessage::LoadProgress(
+        "Reading details of locally-installed casks…".into(),
+    ));
+    let installed_details = brew::fetch_installed_cask_details();
+    let mut casks = casks;
+    brew::merge_casks(&mut casks, installed_details);
     let _ = tx.send(WorkerMessage::LoadProgress(format!(
         "Indexed {} casks. Scanning /Applications…",
         casks.len()
@@ -357,6 +410,7 @@ fn load_apps(tx: Sender<WorkerMessage>) {
     let already_managed: HashSet<&str> = installed.iter().map(|s| s.as_str()).collect();
 
     for app in raw_apps {
+        let app_bid = app.bundle_id.as_deref().map(str::to_lowercase);
         let lower_filename = app.filename.to_lowercase();
         let lower_name = app
             .display_name
@@ -364,28 +418,75 @@ fn load_apps(tx: Sender<WorkerMessage>) {
             .map(str::to_lowercase)
             .unwrap_or_default();
 
-        let mut tokens: Vec<String> = index
-            .by_app_filename
-            .get(&lower_filename)
-            .cloned()
-            .unwrap_or_default();
-        if tokens.is_empty() && !lower_name.is_empty() {
-            tokens = index
-                .by_display_name
-                .get(&lower_name)
-                .cloned()
-                .unwrap_or_default();
+        let mut brew = BrewMatch::NotInBrew;
+
+        // Stage 1: bundle-ID match (strongest signal — name collisions cannot fool this)
+        if let Some(bid) = &app_bid {
+            if let Some(tokens) = index.by_bundle_id.get(bid) {
+                if let Some(t) = tokens.iter().find(|t| already_managed.contains(t.as_str())) {
+                    brew = BrewMatch::AlreadyManaged(make_match(
+                        &index, t, Confidence::Verified,
+                    ));
+                } else if tokens.len() == 1 {
+                    brew = BrewMatch::Available(make_match(
+                        &index, &tokens[0], Confidence::Verified,
+                    ));
+                } else {
+                    brew = BrewMatch::Multiple(
+                        tokens
+                            .iter()
+                            .map(|t| make_match(&index, t, Confidence::Verified))
+                            .collect(),
+                    );
+                }
+            }
         }
 
-        let brew = if tokens.is_empty() {
-            BrewMatch::NotInBrew
-        } else if let Some(t) = tokens.iter().find(|t| already_managed.contains(t.as_str())) {
-            BrewMatch::AlreadyManaged(t.clone())
-        } else if tokens.len() == 1 {
-            BrewMatch::Available(tokens.into_iter().next().unwrap())
-        } else {
-            BrewMatch::Multiple(tokens)
-        };
+        // Stage 2: .app filename match (only if bundle-ID stage didn't match)
+        if matches!(brew, BrewMatch::NotInBrew) {
+            let mut tokens = index
+                .by_app_filename
+                .get(&lower_filename)
+                .cloned()
+                .unwrap_or_default();
+            if tokens.is_empty() && !lower_name.is_empty() {
+                tokens = index
+                    .by_display_name
+                    .get(&lower_name)
+                    .cloned()
+                    .unwrap_or_default();
+            }
+
+            if !tokens.is_empty() {
+                if let Some(t) = tokens.iter().find(|t| already_managed.contains(t.as_str())) {
+                    brew = BrewMatch::AlreadyManaged(make_match(
+                        &index, t, Confidence::Verified,
+                    ));
+                } else {
+                    let scored: Vec<MatchInfo> = tokens
+                        .iter()
+                        .map(|t| {
+                            let info = &index.by_token[t];
+                            let conf = score_match(app_bid.as_deref(), info);
+                            make_match_with(info, conf)
+                        })
+                        .collect();
+
+                    let plausible: Vec<&MatchInfo> = scored
+                        .iter()
+                        .filter(|m| m.confidence != Confidence::Conflicting)
+                        .collect();
+
+                    brew = if plausible.is_empty() {
+                        BrewMatch::Conflicting(scored.clone())
+                    } else if plausible.len() == 1 {
+                        BrewMatch::Available(plausible[0].clone())
+                    } else {
+                        BrewMatch::Multiple(plausible.into_iter().cloned().collect())
+                    };
+                }
+            }
+        }
 
         entries.push(AppEntry {
             path: app.path,
@@ -403,10 +504,16 @@ fn load_apps(tx: Sender<WorkerMessage>) {
 
     entries.sort_by(|a, b| {
         let order = |e: &AppEntry| match &e.brew {
-            BrewMatch::Available(_) => 0,
-            BrewMatch::Multiple(_) => 1,
-            BrewMatch::AlreadyManaged(_) => 2,
-            BrewMatch::NotInBrew => 3,
+            BrewMatch::Available(m) => match m.confidence {
+                Confidence::Verified => 0,
+                Confidence::Likely => 1,
+                Confidence::Unverified => 2,
+                Confidence::Conflicting => 3,
+            },
+            BrewMatch::Multiple(_) => 4,
+            BrewMatch::Conflicting(_) => 5,
+            BrewMatch::AlreadyManaged(_) => 6,
+            BrewMatch::NotInBrew => 7,
         };
         order(a)
             .cmp(&order(b))
@@ -414,4 +521,89 @@ fn load_apps(tx: Sender<WorkerMessage>) {
     });
 
     let _ = tx.send(WorkerMessage::LoadComplete(entries));
+}
+
+fn make_match(index: &brew::CaskIndex, token: &str, confidence: Confidence) -> MatchInfo {
+    let info = &index.by_token[token];
+    make_match_with(info, confidence)
+}
+
+fn make_match_with(info: &brew::CaskInfo, confidence: Confidence) -> MatchInfo {
+    MatchInfo {
+        token: info.token.clone(),
+        confidence,
+        display_name: info.display_names.first().cloned(),
+        homepage: info.homepage.clone(),
+        desc: info.desc.clone(),
+        cask_bundle_ids: info.bundle_ids.clone(),
+    }
+}
+
+/// Decide how confident we are that `info` is the right cask for an app whose local
+/// bundle ID is `app_bid` (already lowercased), based on bundle-ID overlap and
+/// vendor-domain agreement with the cask homepage.
+#[allow(dead_code)]
+fn score_match(app_bid: Option<&str>, info: &brew::CaskInfo) -> Confidence {
+    let cask_bids: Vec<String> = info
+        .bundle_ids
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+
+    if let Some(bid) = app_bid {
+        if cask_bids.iter().any(|cb| bundle_ids_compatible(bid, cb)) {
+            return Confidence::Verified;
+        }
+    }
+
+    if cask_bids.is_empty() {
+        // We have no way to verify — accept on filename alone.
+        return Confidence::Unverified;
+    }
+
+    if let Some(bid) = app_bid {
+        if let Some(home) = &info.homepage {
+            if vendor_domain_matches(bid, home) {
+                return Confidence::Likely;
+            }
+        }
+        // Cask DOES expose bundle IDs, none agree with ours, no vendor match → conflict.
+        return Confidence::Conflicting;
+    }
+
+    // Local app has no bundle ID at all — best we can do is "unverified".
+    Confidence::Unverified
+}
+
+/// Two bundle IDs are "compatible" if they're equal or one is a 3+-component prefix
+/// of the other (e.g. "com.microsoft.copilot" vs "com.microsoft.copilot.macos").
+fn bundle_ids_compatible(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_parts: Vec<&str> = a.split('.').collect();
+    let b_parts: Vec<&str> = b.split('.').collect();
+    let common = a_parts
+        .iter()
+        .zip(b_parts.iter())
+        .take_while(|(x, y)| x == y)
+        .count();
+    common >= 3 && (common == a_parts.len() || common == b_parts.len())
+}
+
+/// True if the reverse-DNS prefix of `bundle_id` matches the registered domain
+/// found in `homepage`. Example: bundle "com.microsoft.copilot-mac" matches a
+/// homepage containing "microsoft.com".
+fn vendor_domain_matches(bundle_id: &str, homepage: &str) -> bool {
+    let parts: Vec<&str> = bundle_id.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    let tld = parts[0];
+    let vendor = parts[1];
+    if vendor.is_empty() {
+        return false;
+    }
+    let domain = format!("{vendor}.{tld}");
+    homepage.to_lowercase().contains(&domain)
 }

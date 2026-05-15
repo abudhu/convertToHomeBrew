@@ -8,7 +8,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::app::{AppState, BrewMatch, Filter, JobStatus, Screen};
+use crate::app::{AppState, BrewMatch, Confidence, Filter, JobStatus, MatchInfo, Screen};
 
 pub fn render(f: &mut Frame, state: &AppState) {
     let area = f.area();
@@ -42,6 +42,9 @@ pub fn render(f: &mut Frame, state: &AppState) {
     }
     if state.help_visible {
         render_help_modal(f, area);
+    }
+    if state.details_visible {
+        render_details_modal(f, area, state);
     }
 }
 
@@ -152,20 +155,21 @@ fn render_table(f: &mut Frame, area: Rect, state: &AppState) {
             let version = app.version.clone().unwrap_or_default();
 
             let brew_cell = match &app.brew {
-                BrewMatch::Available(t) => Span::styled(
-                    format!("✓ {t}"),
-                    Style::default().fg(Color::Green).bold(),
-                ),
-                BrewMatch::AlreadyManaged(t) => Span::styled(
-                    format!("⌂ {t}"),
+                BrewMatch::Available(m) => brew_badge(m, false),
+                BrewMatch::AlreadyManaged(m) => Line::from(Span::styled(
+                    format!("⌂ {}", m.token),
                     Style::default().fg(Color::Blue),
-                ),
-                BrewMatch::Multiple(toks) => Span::styled(
-                    format!("? {} matches", toks.len()),
+                )),
+                BrewMatch::Multiple(ms) => Line::from(Span::styled(
+                    format!("? {} matches", ms.len()),
                     Style::default().fg(Color::Yellow),
-                ),
+                )),
+                BrewMatch::Conflicting(ms) => Line::from(Span::styled(
+                    format!("⚠ wrong cask ({})", ms[0].token),
+                    Style::default().fg(Color::Red).bold(),
+                )),
                 BrewMatch::NotInBrew => {
-                    Span::styled("—", Style::default().fg(Color::DarkGray))
+                    Line::from(Span::styled("—", Style::default().fg(Color::DarkGray)))
                 }
             };
 
@@ -213,6 +217,29 @@ fn render_table(f: &mut Frame, area: Rect, state: &AppState) {
 
     let mut ts = state.table_state.clone();
     f.render_stateful_widget(table, area, &mut ts);
+}
+
+fn brew_badge(m: &MatchInfo, _detail: bool) -> Line<'static> {
+    let (icon, color) = match m.confidence {
+        Confidence::Verified => ("✓", Color::Green),
+        Confidence::Likely => ("≈", Color::Green),
+        Confidence::Unverified => ("?", Color::Yellow),
+        Confidence::Conflicting => ("⚠", Color::Red),
+    };
+    let label = match m.confidence {
+        Confidence::Verified => "verified",
+        Confidence::Likely => "likely",
+        Confidence::Unverified => "unverified",
+        Confidence::Conflicting => "wrong",
+    };
+    Line::from(vec![
+        Span::styled(format!("{icon} "), Style::default().fg(color).bold()),
+        Span::styled(m.token.clone(), Style::default().fg(color).bold()),
+        Span::styled(
+            format!("  ({label})"),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ])
 }
 
 fn render_job_status(status: &JobStatus, detail: Option<&str>) -> Line<'static> {
@@ -284,7 +311,7 @@ fn render_options(f: &mut Frame, area: Rect, state: &AppState) {
 fn render_status_bar(f: &mut Frame, area: Rect, state: &AppState) {
     let keys = match state.screen {
         Screen::Loading => " q quit ",
-        Screen::AppList => " ↑↓/jk move  Space select  a all  n none  f filter  b backup  z zip  g GO  r rescan  ? help  q quit ",
+        Screen::AppList => " ↑↓/jk move  Space select  a all  n none  d details  f filter  b backup  z zip  g GO  r rescan  ? help  q quit ",
         Screen::Confirm => " y/Enter confirm   n/Esc cancel ",
         Screen::Running => " (working — Ctrl+C to abort) ",
         Screen::Done => " r rescan   q quit ",
@@ -319,11 +346,30 @@ fn render_confirm_modal(f: &mut Frame, area: Rect, state: &AppState) {
     ];
     for a in &selected {
         if let Some(t) = a.cask_token() {
+            let conf_label = match &a.brew {
+                BrewMatch::Available(m) => match m.confidence {
+                    Confidence::Verified => "verified",
+                    Confidence::Likely => "likely",
+                    Confidence::Unverified => "unverified",
+                    Confidence::Conflicting => "wrong",
+                },
+                _ => "",
+            };
+            let conf_color = match &a.brew {
+                BrewMatch::Available(m) => match m.confidence {
+                    Confidence::Verified | Confidence::Likely => Color::Green,
+                    Confidence::Unverified => Color::Yellow,
+                    Confidence::Conflicting => Color::Red,
+                },
+                _ => Color::Gray,
+            };
             lines.push(Line::from(vec![
                 Span::styled("  • ", Style::default().fg(Color::Cyan)),
                 Span::styled(a.display_name.clone(), Style::default().fg(Color::White).bold()),
                 Span::raw("  →  "),
                 Span::styled(format!("brew install --cask {t}"), Style::default().fg(Color::Green)),
+                Span::raw("  "),
+                Span::styled(format!("[{conf_label}]"), Style::default().fg(conf_color)),
             ]));
         }
     }
@@ -435,6 +481,117 @@ fn render_done_modal(f: &mut Frame, area: Rect, state: &AppState) {
     f.render_widget(para, popup);
 }
 
+fn render_details_modal(f: &mut Frame, area: Rect, state: &AppState) {
+    let popup = centered_rect(75, 70, area);
+    f.render_widget(Clear, popup);
+    let Some(idx) = state.current_app_index() else {
+        return;
+    };
+    let app = &state.apps[idx];
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            app.display_name.clone(),
+            Style::default().fg(Color::White).bold(),
+        )),
+        Line::from(Span::styled(
+            app.path.display().to_string(),
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(""),
+    ];
+
+    let label = |k: &str, v: &str| {
+        Line::from(vec![
+            Span::styled(format!("  {k:<14}"), Style::default().fg(Color::DarkGray)),
+            Span::styled(v.to_string(), Style::default().fg(Color::White)),
+        ])
+    };
+    lines.push(label("Bundle ID:", app.bundle_id.as_deref().unwrap_or("(none)")));
+    lines.push(label("Version:", app.version.as_deref().unwrap_or("(none)")));
+    lines.push(Line::from(""));
+
+    let matches: Vec<&MatchInfo> = match &app.brew {
+        BrewMatch::Available(m) | BrewMatch::AlreadyManaged(m) => vec![m],
+        BrewMatch::Multiple(ms) | BrewMatch::Conflicting(ms) => ms.iter().collect(),
+        BrewMatch::NotInBrew => vec![],
+    };
+
+    if matches.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No Homebrew cask matches this app.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        let header = match &app.brew {
+            BrewMatch::Conflicting(_) => Span::styled(
+                "  ⚠ Filename matches but bundle IDs disagree — install manually if you're sure.",
+                Style::default().fg(Color::Red).bold(),
+            ),
+            BrewMatch::Multiple(_) => Span::styled(
+                "  Multiple casks match. Pick one and install manually:",
+                Style::default().fg(Color::Yellow).bold(),
+            ),
+            _ => Span::styled(
+                "  Cask details:",
+                Style::default().fg(Color::Cyan).bold(),
+            ),
+        };
+        lines.push(Line::from(header));
+        lines.push(Line::from(""));
+
+        for m in &matches {
+            let conf_color = match m.confidence {
+                Confidence::Verified | Confidence::Likely => Color::Green,
+                Confidence::Unverified => Color::Yellow,
+                Confidence::Conflicting => Color::Red,
+            };
+            lines.push(Line::from(vec![
+                Span::styled("  • ", Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    m.token.clone(),
+                    Style::default().fg(Color::White).bold(),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    format!("[{:?}]", m.confidence),
+                    Style::default().fg(conf_color),
+                ),
+            ]));
+            if let Some(d) = &m.display_name {
+                lines.push(label("    name:", d));
+            }
+            if let Some(d) = &m.desc {
+                lines.push(label("    desc:", d));
+            }
+            if let Some(h) = &m.homepage {
+                lines.push(label("    home:", h));
+            }
+            if !m.cask_bundle_ids.is_empty() {
+                lines.push(label(
+                    "    bundles:",
+                    &m.cask_bundle_ids.join(", "),
+                ));
+            }
+            lines.push(label("    cmd:", &format!("brew install --cask {}", m.token)));
+            lines.push(Line::from(""));
+        }
+    }
+
+    lines.push(Line::from(Span::styled(
+        "Press d/Esc/Enter to close",
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Details ");
+    let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
+    f.render_widget(para, popup);
+}
+
 fn render_help_modal(f: &mut Frame, area: Rect) {
     let popup = centered_rect(60, 60, area);
     f.render_widget(Clear, popup);
@@ -450,6 +607,7 @@ fn render_help_modal(f: &mut Frame, area: Rect) {
         Line::from("  b              toggle backup option"),
         Line::from("  z              toggle zip-backups option"),
         Line::from("  g              GO — start replacing selected apps"),
+        Line::from("  d              show full details for the highlighted app"),
         Line::from("  r              re-scan apps"),
         Line::from("  ?              this help"),
         Line::from("  q / Esc        quit"),

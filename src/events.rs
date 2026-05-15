@@ -20,6 +20,16 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent) -> EventOutcome {
         return EventOutcome::Continue;
     }
 
+    if state.details_visible {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('d') | KeyCode::Char('q') | KeyCode::Enter => {
+                state.details_visible = false;
+            }
+            _ => {}
+        }
+        return EventOutcome::Continue;
+    }
+
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
         return EventOutcome::Quit;
     }
@@ -52,6 +62,7 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent) -> EventOutcome {
                 KeyCode::Char('b') => state.options.backup = !state.options.backup,
                 KeyCode::Char('z') => state.options.zip_backups = !state.options.zip_backups,
                 KeyCode::Char('r') => state.start_loading(),
+                KeyCode::Char('d') => state.details_visible = true,
                 KeyCode::Char('?') => state.help_visible = true,
                 _ => {}
             }

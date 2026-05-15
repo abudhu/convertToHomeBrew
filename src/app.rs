@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::thread;
@@ -120,6 +120,7 @@ pub enum Filter {
 pub struct Options {
     pub backup: bool,
     pub zip_backups: bool,
+    pub show_output: bool,
 }
 
 impl Default for Options {
@@ -127,6 +128,7 @@ impl Default for Options {
         Self {
             backup: true,
             zip_backups: true,
+            show_output: true,
         }
     }
 }
@@ -142,10 +144,16 @@ pub enum WorkerMessage {
         status: JobStatus,
         detail: Option<String>,
     },
+    JobOutput {
+        index: usize,
+        line: String,
+    },
     AllJobsComplete {
         backup_archive: Option<PathBuf>,
     },
 }
+
+const OUTPUT_RING_CAPACITY: usize = 400;
 
 pub struct AppState {
     pub screen: Screen,
@@ -160,6 +168,7 @@ pub struct AppState {
     pub details_visible: bool,
     pub backup_archive: Option<PathBuf>,
     pub running_index: Option<usize>,
+    pub output_lines: VecDeque<(usize, String)>,
 
     rx: Option<Receiver<WorkerMessage>>,
 }
@@ -179,6 +188,7 @@ impl AppState {
             details_visible: false,
             backup_archive: None,
             running_index: None,
+            output_lines: VecDeque::with_capacity(OUTPUT_RING_CAPACITY),
             rx: None,
         }
     }
@@ -244,6 +254,12 @@ impl AppState {
                 {
                     self.running_index = None;
                 }
+            }
+            WorkerMessage::JobOutput { index, line } => {
+                if self.output_lines.len() >= OUTPUT_RING_CAPACITY {
+                    self.output_lines.pop_front();
+                }
+                self.output_lines.push_back((index, line));
             }
             WorkerMessage::AllJobsComplete { backup_archive } => {
                 self.screen = Screen::Done;
@@ -355,6 +371,7 @@ impl AppState {
         let (tx, rx) = std::sync::mpsc::channel();
         self.rx = Some(rx);
         self.screen = Screen::Running;
+        self.output_lines.clear();
         for a in &mut self.apps {
             if a.selected {
                 a.status = JobStatus::Queued;

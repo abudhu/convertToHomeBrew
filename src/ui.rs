@@ -12,14 +12,28 @@ use crate::app::{AppState, BrewMatch, Confidence, Filter, JobStatus, MatchInfo, 
 
 pub fn render(f: &mut Frame, state: &AppState) {
     let area = f.area();
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
+    let show_output_panel = state.options.show_output
+        && (state.screen == Screen::Running || !state.output_lines.is_empty());
+
+    let constraints = if show_output_panel {
+        vec![
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(10),
+            Constraint::Length(4),
+            Constraint::Length(1),
+        ]
+    } else {
+        vec![
             Constraint::Length(3),
             Constraint::Min(5),
             Constraint::Length(4),
             Constraint::Length(1),
-        ])
+        ]
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
         .split(area);
 
     render_header(f, chunks[0], state);
@@ -31,8 +45,14 @@ pub fn render(f: &mut Frame, state: &AppState) {
         }
     }
 
-    render_options(f, chunks[2], state);
-    render_status_bar(f, chunks[3], state);
+    if show_output_panel {
+        render_output_panel(f, chunks[2], state);
+        render_options(f, chunks[3], state);
+        render_status_bar(f, chunks[4], state);
+    } else {
+        render_options(f, chunks[2], state);
+        render_status_bar(f, chunks[3], state);
+    }
 
     if state.screen == Screen::Confirm {
         render_confirm_modal(f, area, state);
@@ -270,6 +290,50 @@ fn render_job_status(status: &JobStatus, detail: Option<&str>) -> Line<'static> 
     Line::from(spans)
 }
 
+fn render_output_panel(f: &mut Frame, area: Rect, state: &AppState) {
+    let title = match state.running_index.and_then(|i| state.apps.get(i)) {
+        Some(app) => format!(" Output — {}  (o to hide) ", app.display_name),
+        None => " Output  (o to hide) ".to_string(),
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(title);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let visible_rows = inner.height as usize;
+    if visible_rows == 0 {
+        return;
+    }
+
+    let lines: Vec<Line<'static>> = state
+        .output_lines
+        .iter()
+        .rev()
+        .take(visible_rows)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|(_, line)| {
+            let style = if line.contains("==>") {
+                Style::default().fg(Color::Cyan).bold()
+            } else if line.to_lowercase().contains("error")
+                || line.to_lowercase().contains("warning")
+            {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            Line::from(Span::styled(line.clone(), style))
+        })
+        .collect();
+
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    f.render_widget(para, inner);
+}
+
 fn render_options(f: &mut Frame, area: Rect, state: &AppState) {
     let on = Style::default().fg(Color::Green).bold();
     let off = Style::default().fg(Color::DarkGray);
@@ -286,6 +350,8 @@ fn render_options(f: &mut Frame, area: Rect, state: &AppState) {
         label(state.options.backup, "Backup ~/Library prefs (b)"),
         Span::raw("    "),
         label(state.options.zip_backups, "Zip backups into one archive (z)"),
+        Span::raw("    "),
+        label(state.options.show_output, "Show brew output (o)"),
     ]);
     let l2 = Line::from(vec![
         Span::styled(" Filter:   ", Style::default().fg(Color::White).bold()),
@@ -311,9 +377,9 @@ fn render_options(f: &mut Frame, area: Rect, state: &AppState) {
 fn render_status_bar(f: &mut Frame, area: Rect, state: &AppState) {
     let keys = match state.screen {
         Screen::Loading => " q quit ",
-        Screen::AppList => " ↑↓/jk move  Space select  a all  n none  d details  f filter  b backup  z zip  g GO  r rescan  ? help  q quit ",
+        Screen::AppList => " ↑↓/jk move  Space select  a all  n none  d details  f filter  b backup  z zip  o output  g GO  r rescan  ? help  q quit ",
         Screen::Confirm => " y/Enter confirm   n/Esc cancel ",
-        Screen::Running => " (working — Ctrl+C to abort) ",
+        Screen::Running => " (working — Ctrl+C to abort)   o toggle output panel ",
         Screen::Done => " r rescan   q quit ",
     };
     let msg = if !state.status_message.is_empty() {
@@ -606,6 +672,7 @@ fn render_help_modal(f: &mut Frame, area: Rect) {
         Line::from("  f              toggle filter (replaceable / all)"),
         Line::from("  b              toggle backup option"),
         Line::from("  z              toggle zip-backups option"),
+        Line::from("  o              toggle live brew install output panel"),
         Line::from("  g              GO — start replacing selected apps"),
         Line::from("  d              show full details for the highlighted app"),
         Line::from("  r              re-scan apps"),

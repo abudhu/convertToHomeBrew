@@ -1,8 +1,9 @@
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
+use std::thread;
 use std::time::Instant;
 
 use chrono::Local;
@@ -65,7 +66,7 @@ pub fn run_jobs(tx: Sender<WorkerMessage>, jobs: Vec<(usize, AppEntry)>, opts: O
         }
 
         send(JobStatus::Installing, Some(format!("brew install --cask {token}")));
-        match brew_install(&token) {
+        match brew_install(&token, &tx, *idx) {
             Ok(()) => send(JobStatus::Done, Some(format!("installed via brew: {token}"))),
             Err(e) => send(
                 JobStatus::Failed(format!("brew install failed: {e}")),
@@ -129,25 +130,161 @@ fn move_to_trash(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn brew_install(token: &str) -> Result<(), String> {
+fn brew_install(
+    token: &str,
+    tx: &Sender<WorkerMessage>,
+    index: usize,
+) -> Result<(), String> {
     let mut cmd = Command::new("brew");
-    cmd.args(["install", "--cask", token]);
-    cmd.env("HOMEBREW_NO_AUTO_UPDATE", "1");
+    cmd.args(["install", "--cask", token])
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .env("HOMEBREW_NO_ENV_HINTS", "1")
+        .env("HOMEBREW_COLOR", "0")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
     let started = Instant::now();
-    match cmd.output() {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let last = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
-            Err(format!(
-                "exit {} after {:.1}s: {}",
-                out.status.code().unwrap_or(-1),
-                started.elapsed().as_secs_f32(),
-                last.chars().take(120).collect::<String>()
-            ))
-        }
-        Err(e) => Err(e.to_string()),
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let stdout_handle = stdout.map(|s| {
+        let tx = tx.clone();
+        thread::spawn(move || stream_lines(s, tx, index))
+    });
+    let stderr_handle = stderr.map(|s| {
+        let tx = tx.clone();
+        thread::spawn(move || stream_lines(s, tx, index))
+    });
+
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if let Some(h) = stdout_handle {
+        let _ = h.join();
     }
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "exit {} after {:.1}s",
+            status.code().unwrap_or(-1),
+            started.elapsed().as_secs_f32()
+        ))
+    }
+}
+
+/// Read lines from a pipe and forward each to the TUI. We split on both `\n`
+/// and `\r` so brew's progress-bar carriage returns don't appear as one
+/// monstrously long line.
+fn stream_lines<R: Read>(reader: R, tx: Sender<WorkerMessage>, index: usize) {
+    let mut buf = BufReader::new(reader);
+    let mut chunk = Vec::with_capacity(256);
+    loop {
+        chunk.clear();
+        let n = match read_until_any(&mut buf, b"\n\r", &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 {
+            break;
+        }
+        // strip the delimiter
+        if matches!(chunk.last(), Some(b'\n' | b'\r')) {
+            chunk.pop();
+        }
+        if chunk.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&strip_ansi(&chunk)).to_string();
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let _ = tx.send(WorkerMessage::JobOutput {
+            index,
+            line: trimmed.to_string(),
+        });
+    }
+}
+
+fn read_until_any<R: BufRead>(
+    reader: &mut R,
+    delims: &[u8],
+    out: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    let mut total = 0;
+    loop {
+        let (done, used) = {
+            let available = match reader.fill_buf() {
+                Ok([]) => return Ok(total),
+                Ok(b) => b,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            match available.iter().position(|b| delims.contains(b)) {
+                Some(i) => {
+                    out.extend_from_slice(&available[..=i]);
+                    (true, i + 1)
+                }
+                None => {
+                    out.extend_from_slice(available);
+                    (false, available.len())
+                }
+            }
+        };
+        reader.consume(used);
+        total += used;
+        if done {
+            return Ok(total);
+        }
+    }
+}
+
+/// Strip CSI / OSC ANSI escape sequences so the TUI never has to paint raw
+/// terminal control codes.
+fn strip_ansi(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == 0x1b && i + 1 < input.len() {
+            match input[i + 1] {
+                b'[' => {
+                    i += 2;
+                    while i < input.len() && !(0x40..=0x7e).contains(&input[i]) {
+                        i += 1;
+                    }
+                    if i < input.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b']' => {
+                    i += 2;
+                    while i < input.len() && input[i] != 0x07 && input[i] != 0x1b {
+                        i += 1;
+                    }
+                    if i < input.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                _ => {
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
 }
 
 fn run_osascript(script: &str) -> std::io::Result<std::process::Output> {

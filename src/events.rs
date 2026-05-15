@@ -61,6 +61,7 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent) -> EventOutcome {
                 KeyCode::Char('f') => state.toggle_filter(),
                 KeyCode::Char('b') => state.options.backup = !state.options.backup,
                 KeyCode::Char('z') => state.options.zip_backups = !state.options.zip_backups,
+                KeyCode::Char('o') => state.options.show_output = !state.options.show_output,
                 KeyCode::Char('r') => state.start_loading(),
                 KeyCode::Char('d') => state.details_visible = true,
                 KeyCode::Char('?') => state.help_visible = true,
@@ -81,7 +82,10 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent) -> EventOutcome {
         }
 
         Screen::Running => {
-            // No interaction except Ctrl+C (handled above)
+            // Allow toggling the output panel even while jobs are running.
+            if let KeyCode::Char('o') = key.code {
+                state.options.show_output = !state.options.show_output;
+            }
             EventOutcome::Continue
         }
 

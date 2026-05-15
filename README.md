@@ -64,6 +64,7 @@ cthb
 | `f` | Toggle filter (replaceable only ↔ all) |
 | `b` | Toggle prefs backup |
 | `z` | Toggle backup zipping |
+| `o` | Toggle live brew install output panel |
 | `g` | **Go** — confirm and start replacing |
 | `r` | Re-scan |
 | `?` | Help |

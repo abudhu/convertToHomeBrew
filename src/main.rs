@@ -115,6 +115,10 @@ fn run_scan_only() -> Result<()> {
     brew::merge_casks(&mut casks, installed_details);
     eprintln!("Indexed {} casks. Scanning /Applications…", casks.len());
     let installed: HashSet<String> = brew::installed_casks().into_iter().collect();
+    let is_managed = |full_token: &str| -> bool {
+        installed.contains(brew::short_token(full_token))
+            || installed.contains(full_token)
+    };
     let index = brew::build_index(&casks);
     let raw = scanner::scan_applications();
 
@@ -141,7 +145,7 @@ fn run_scan_only() -> Result<()> {
         // Stage 1: bundle ID
         if let Some(bid) = &app_bid {
             if let Some(tokens) = index.by_bundle_id.get(bid) {
-                if let Some(t) = tokens.iter().find(|t| installed.contains(t.as_str())) {
+                if let Some(t) = tokens.iter().find(|t| is_managed(t.as_str())) {
                     brew = BrewMatch::AlreadyManaged(make_scan_match(&index, t, Confidence::Verified, &[]));
                 } else if let Some((primary, alts)) = pick_canonical_scan(tokens) {
                     brew = BrewMatch::Available(make_scan_match(&index, &primary, Confidence::Verified, &alts));
@@ -160,7 +164,7 @@ fn run_scan_only() -> Result<()> {
                 tokens = index.by_display_name.get(&lower_name).cloned().unwrap_or_default();
             }
             if !tokens.is_empty() {
-                if let Some(t) = tokens.iter().find(|t| installed.contains(t.as_str())) {
+                if let Some(t) = tokens.iter().find(|t| is_managed(t.as_str())) {
                     brew = BrewMatch::AlreadyManaged(make_scan_match(&index, t, Confidence::Verified, &[]));
                 } else {
                     let scored: Vec<crate::app::MatchInfo> = tokens

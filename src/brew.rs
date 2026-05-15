@@ -252,6 +252,40 @@ fn bundle_id_from_path(path: &str) -> Option<String> {
     None
 }
 
+/// Returns the "short" form of a cask token: the last `/`-delimited segment.
+/// `brew list --cask` only emits short tokens, even for tap-installed casks
+/// like `supercmdlabs/supercmd/supercmd`, so comparing full tokens against
+/// that list misses third-party-tap installs. Always compare on this short form.
+/// Live check via brew itself: returns the installed version of a cask if any.
+/// Used for pre-flight verification so we never trash an .app for a cask that
+/// brew already considers installed (which would cause `brew install` to try
+/// to upgrade and fail because the .app source is gone).
+pub fn installed_version(token: &str) -> Option<String> {
+    let out = Command::new("brew")
+        .args(["info", "--json=v2", "--cask", token])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let arr = v.get("casks")?.as_array()?;
+    let cask = arr.first()?;
+    let installed = cask.get("installed")?;
+    if installed.is_null() {
+        return None;
+    }
+    installed.as_str().map(String::from)
+}
+
+/// Returns the "short" form of a cask token: the last `/`-delimited segment.
+/// `brew list --cask` only emits short tokens, even for tap-installed casks
+/// like `supercmdlabs/supercmd/supercmd`, so comparing full tokens against
+/// that list misses third-party-tap installs. Always compare on this short form.
+pub fn short_token(token: &str) -> &str {
+    token.rsplit('/').next().unwrap_or(token)
+}
+
 pub fn installed_casks() -> Vec<String> {
     let Ok(out) = Command::new("brew").args(["list", "--cask"]).output() else {
         return Vec::new();
@@ -359,6 +393,13 @@ mod tests {
         assert!(!looks_like_bundle_id("just-a-name"));
         assert!(!looks_like_bundle_id("com.foo"));
         assert!(!looks_like_bundle_id("/path/with/slash"));
+    }
+
+    #[test]
+    fn short_token_strips_tap_prefix() {
+        assert_eq!(short_token("supercmdlabs/supercmd/supercmd"), "supercmd");
+        assert_eq!(short_token("zed"), "zed");
+        assert_eq!(short_token("homebrew/cask/firefox"), "firefox");
     }
 }
 

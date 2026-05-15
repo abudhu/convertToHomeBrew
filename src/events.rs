@@ -95,15 +95,22 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent) -> EventOutcome {
         }
 
         Screen::Running => {
-            // Allow toggling the output panel even while jobs are running.
-            if let KeyCode::Char('o') = key.code {
-                state.options.show_output = !state.options.show_output;
+            // Allow toggling the output panel and unpinning failed-job pin
+            // even while jobs are running.
+            match key.code {
+                KeyCode::Char('o') => state.options.show_output = !state.options.show_output,
+                KeyCode::Char('p') => state.pinned_output_index = None,
+                _ => {}
             }
             EventOutcome::Continue
         }
 
         Screen::Done => match key.code {
             KeyCode::Char('q') | KeyCode::Esc | KeyCode::Enter => EventOutcome::Quit,
+            KeyCode::Char('p') => {
+                state.pinned_output_index = None;
+                EventOutcome::Continue
+            }
             KeyCode::Char('r') => {
                 state.start_loading();
                 EventOutcome::Continue

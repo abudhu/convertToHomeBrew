@@ -233,6 +233,10 @@ pub struct AppState {
     pub backup_archive: Option<PathBuf>,
     pub running_index: Option<usize>,
     pub output_lines: VecDeque<(usize, String)>,
+    /// When set, the output panel is force-shown and displays only lines for
+    /// this app index (used to pin the user's attention on a failed job's
+    /// brew output even after subsequent jobs run).
+    pub pinned_output_index: Option<usize>,
 
     rx: Option<Receiver<WorkerMessage>>,
 }
@@ -254,6 +258,7 @@ impl AppState {
             backup_archive: None,
             running_index: None,
             output_lines: VecDeque::with_capacity(OUTPUT_RING_CAPACITY),
+            pinned_output_index: None,
             rx: None,
         }
     }
@@ -315,6 +320,12 @@ impl AppState {
                     app.status_detail = detail;
                 }
                 self.running_index = Some(index);
+                if let JobStatus::Failed(_) = &status {
+                    // Pin the output panel to this failure so the user can
+                    // read the brew error in context.
+                    self.pinned_output_index = Some(index);
+                    self.options.show_output = true;
+                }
                 if matches!(status, JobStatus::Done | JobStatus::Failed(_) | JobStatus::Skipped(_))
                 {
                     self.running_index = None;
@@ -524,6 +535,7 @@ impl AppState {
         self.rx = Some(rx);
         self.screen = Screen::Running;
         self.output_lines.clear();
+        self.pinned_output_index = None;
         for a in &mut self.apps {
             if a.selected {
                 a.status = JobStatus::Queued;
@@ -577,6 +589,10 @@ fn load_apps(tx: Sender<WorkerMessage>) {
     let raw_apps = scanner::scan_applications();
     let mut entries = Vec::with_capacity(raw_apps.len());
     let already_managed: HashSet<&str> = installed.iter().map(|s| s.as_str()).collect();
+    let is_managed = |full_token: &str| -> bool {
+        already_managed.contains(brew::short_token(full_token))
+            || already_managed.contains(full_token)
+    };
 
     for app in raw_apps {
         let app_bid = app.bundle_id.as_deref().map(str::to_lowercase);
@@ -592,7 +608,7 @@ fn load_apps(tx: Sender<WorkerMessage>) {
         // Stage 1: bundle-ID match (strongest signal — name collisions cannot fool this)
         if let Some(bid) = &app_bid {
             if let Some(tokens) = index.by_bundle_id.get(bid) {
-                if let Some(t) = tokens.iter().find(|t| already_managed.contains(t.as_str())) {
+                if let Some(t) = tokens.iter().find(|t| is_managed(t.as_str())) {
                     brew = BrewMatch::AlreadyManaged(make_match(
                         &index, t, Confidence::Verified, &[],
                     ));
@@ -630,7 +646,7 @@ fn load_apps(tx: Sender<WorkerMessage>) {
             }
 
             if !tokens.is_empty() {
-                if let Some(t) = tokens.iter().find(|t| already_managed.contains(t.as_str())) {
+                if let Some(t) = tokens.iter().find(|t| is_managed(t.as_str())) {
                     brew = BrewMatch::AlreadyManaged(make_match(
                         &index, t, Confidence::Verified, &[],
                     ));

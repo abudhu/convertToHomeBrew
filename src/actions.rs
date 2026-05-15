@@ -11,6 +11,7 @@ use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 
 use crate::app::{AppEntry, JobStatus, Options, WorkerMessage};
+use crate::brew;
 
 pub fn run_jobs(tx: Sender<WorkerMessage>, jobs: Vec<(usize, AppEntry)>, opts: Options) {
     let timestamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
@@ -36,6 +37,21 @@ pub fn run_jobs(tx: Sender<WorkerMessage>, jobs: Vec<(usize, AppEntry)>, opts: O
             );
             continue;
         };
+
+        // Pre-flight: ask brew itself whether this cask is already installed.
+        // Defends against any matching-logic bug that would otherwise have us
+        // trash a perfectly-good .app and then watch `brew install` fail
+        // because the source bundle is gone.
+        if let Some(version) = brew::installed_version(&token) {
+            send(
+                JobStatus::Skipped("already installed".into()),
+                Some(format!(
+                    "brew already manages this cask (version {version}). Run `brew upgrade --cask {}` if you want to update.",
+                    brew::short_token(&token)
+                )),
+            );
+            continue;
+        }
 
         if opts.backup {
             send(JobStatus::BackingUp, None);

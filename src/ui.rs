@@ -8,12 +8,14 @@ use ratatui::{
     Frame,
 };
 
-use crate::app::{AppState, BrewMatch, ChooserState, Confidence, Filter, JobStatus, MatchInfo, Screen};
+use crate::app::{AppEntry, AppState, BrewMatch, ChooserState, Confidence, Filter, JobStatus, MatchInfo, Screen};
 
 pub fn render(f: &mut Frame, state: &AppState) {
     let area = f.area();
-    let show_output_panel = state.options.show_output
-        && (state.screen == Screen::Running || !state.output_lines.is_empty());
+    let show_output_panel = (state.options.show_output || state.pinned_output_index.is_some())
+        && (state.screen == Screen::Running
+            || state.screen == Screen::Done
+            || !state.output_lines.is_empty());
 
     let constraints = if show_output_panel {
         vec![
@@ -159,6 +161,15 @@ fn render_table(f: &mut Frame, area: Rect, state: &AppState) {
         });
     let header = Row::new(header_cells).height(1);
 
+    // Approximate the status column width so we can truncate long failure
+    // messages instead of letting them spill past the table edge. Mirrors the
+    // widths array below.
+    let inner_width = area.width.saturating_sub(2);
+    let fixed = 3u16 + 10 + 3 /* gutters */;
+    let dynamic = inner_width.saturating_sub(fixed);
+    let status_col_width = dynamic.saturating_mul(40) / 100;
+    let status_col_width = status_col_width.max(20) as usize;
+
     let rows: Vec<Row> = visible
         .iter()
         .map(|&i| {
@@ -209,7 +220,11 @@ fn render_table(f: &mut Frame, area: Rect, state: &AppState) {
                 }
             };
 
-            let status = render_job_status(&app.status, app.status_detail.as_deref());
+            let status = render_job_status(
+                &app.status,
+                app.status_detail.as_deref(),
+                status_col_width,
+            );
 
             Row::new(vec![
                 Cell::from(check),
@@ -285,7 +300,11 @@ fn brew_badge(m: &MatchInfo, _detail: bool) -> Line<'static> {
     Line::from(spans)
 }
 
-fn render_job_status(status: &JobStatus, detail: Option<&str>) -> Line<'static> {
+fn render_job_status(
+    status: &JobStatus,
+    detail: Option<&str>,
+    max_width: usize,
+) -> Line<'static> {
     let (icon, text, color) = match status {
         JobStatus::Idle => ("", "".to_string(), Color::DarkGray),
         JobStatus::Queued => ("⏳", "queued".to_string(), Color::DarkGray),
@@ -297,31 +316,68 @@ fn render_job_status(status: &JobStatus, detail: Option<&str>) -> Line<'static> 
         JobStatus::Failed(e) => ("✗", format!("failed: {e}"), Color::Red),
         JobStatus::Skipped(e) => ("·", format!("skipped: {e}"), Color::DarkGray),
     };
+
+    // Build the unstyled string first, truncate, then split back into spans
+    // so the icon retains its colour and a trailing ellipsis signals more.
+    let icon_part = if icon.is_empty() {
+        String::new()
+    } else {
+        format!("{icon} ")
+    };
+    let detail_part = match detail {
+        Some(d) if !d.is_empty() => format!(" ({d})"),
+        _ => String::new(),
+    };
+
+    let icon_len = icon_part.chars().count();
+    let body_budget = max_width.saturating_sub(icon_len + 1); // 1 for ellipsis safety
+    let body_full = format!("{text}{detail_part}");
+    let (body, truncated) = if body_full.chars().count() > body_budget {
+        let mut s: String = body_full.chars().take(body_budget.saturating_sub(1)).collect();
+        s.push('…');
+        (s, true)
+    } else {
+        (body_full, false)
+    };
+
     let mut spans = Vec::new();
-    if !icon.is_empty() {
-        spans.push(Span::styled(format!("{icon} "), Style::default().fg(color)));
+    if !icon_part.is_empty() {
+        spans.push(Span::styled(icon_part, Style::default().fg(color)));
     }
-    spans.push(Span::styled(text, Style::default().fg(color)));
-    if let Some(d) = detail {
-        if !d.is_empty() {
-            spans.push(Span::styled(
-                format!(" ({d})"),
-                Style::default().fg(Color::DarkGray),
-            ));
-        }
+    spans.push(Span::styled(body, Style::default().fg(color)));
+    if truncated {
+        spans.push(Span::styled(
+            "  [d]",
+            Style::default().fg(Color::Cyan).bold(),
+        ));
     }
     Line::from(spans)
 }
 
 fn render_output_panel(f: &mut Frame, area: Rect, state: &AppState) {
-    let title = match state.running_index.and_then(|i| state.apps.get(i)) {
-        Some(app) => format!(" Output — {}  (o to hide) ", app.display_name),
-        None => " Output  (o to hide) ".to_string(),
+    let pinned_app = state
+        .pinned_output_index
+        .and_then(|i| state.apps.get(i).map(|a| (i, a)));
+    let title = if let Some((_, app)) = pinned_app {
+        format!(
+            " ⚠ Output (pinned to FAILED job: {})  press 'p' to unpin ",
+            app.display_name
+        )
+    } else {
+        match state.running_index.and_then(|i| state.apps.get(i)) {
+            Some(app) => format!(" Output — {}  (o to hide) ", app.display_name),
+            None => " Output  (o to hide) ".to_string(),
+        }
+    };
+    let border_color = if pinned_app.is_some() {
+        Color::Red
+    } else {
+        Color::DarkGray
     };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(Color::DarkGray))
+        .border_style(Style::default().fg(border_color))
         .title(title);
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -331,9 +387,12 @@ fn render_output_panel(f: &mut Frame, area: Rect, state: &AppState) {
         return;
     }
 
+    // Filter to pinned job's lines if pinned, otherwise show everything.
+    let filter_idx: Option<usize> = state.pinned_output_index;
     let lines: Vec<Line<'static>> = state
         .output_lines
         .iter()
+        .filter(|(idx, _)| filter_idx.is_none_or(|p| *idx == p))
         .rev()
         .take(visible_rows)
         .collect::<Vec<_>>()
@@ -342,9 +401,9 @@ fn render_output_panel(f: &mut Frame, area: Rect, state: &AppState) {
         .map(|(_, line)| {
             let style = if line.contains("==>") {
                 Style::default().fg(Color::Cyan).bold()
-            } else if line.to_lowercase().contains("error")
-                || line.to_lowercase().contains("warning")
-            {
+            } else if line.to_lowercase().starts_with("error") {
+                Style::default().fg(Color::Red).bold()
+            } else if line.to_lowercase().contains("warning") {
                 Style::default().fg(Color::Yellow)
             } else {
                 Style::default().fg(Color::White)
@@ -402,8 +461,8 @@ fn render_status_bar(f: &mut Frame, area: Rect, state: &AppState) {
         Screen::Loading => " q quit ",
         Screen::AppList => " ↑↓/jk move  Space sel  →/Enter choose  c clear  a all  n none  d details  f filter  b backup  z zip  o output  g GO  r rescan  ? help  q quit ",
         Screen::Confirm => " y/Enter confirm   n/Esc cancel ",
-        Screen::Running => " (working — Ctrl+C to abort)   o toggle output panel ",
-        Screen::Done => " r rescan   q quit ",
+        Screen::Running => " (working — Ctrl+C to abort)   o toggle output   p unpin ",
+        Screen::Done => " r rescan   p unpin output   q quit ",
     };
     let msg = if !state.status_message.is_empty() {
         format!("  {}", state.status_message)
@@ -500,7 +559,7 @@ fn render_confirm_modal(f: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn render_done_modal(f: &mut Frame, area: Rect, state: &AppState) {
-    let popup = centered_rect(60, 35, area);
+    let popup = centered_rect(75, 60, area);
     f.render_widget(Clear, popup);
 
     let done = state
@@ -508,21 +567,32 @@ fn render_done_modal(f: &mut Frame, area: Rect, state: &AppState) {
         .iter()
         .filter(|a| matches!(a.status, JobStatus::Done))
         .count();
-    let failed = state
+    let failures: Vec<&AppEntry> = state
         .apps
         .iter()
         .filter(|a| matches!(a.status, JobStatus::Failed(_)))
-        .count();
-    let skipped = state
+        .collect();
+    let skips: Vec<&AppEntry> = state
         .apps
         .iter()
         .filter(|a| matches!(a.status, JobStatus::Skipped(_)))
-        .count();
+        .collect();
+
+    let title_color = if !failures.is_empty() {
+        Color::Yellow
+    } else {
+        Color::Green
+    };
+    let title = if !failures.is_empty() {
+        "Migration finished with errors."
+    } else {
+        "Migration finished."
+    };
 
     let mut lines = vec![
         Line::from(Span::styled(
-            "Migration finished.",
-            Style::default().fg(Color::Green).bold(),
+            title,
+            Style::default().fg(title_color).bold(),
         )),
         Line::from(""),
         Line::from(vec![
@@ -530,13 +600,67 @@ fn render_done_modal(f: &mut Frame, area: Rect, state: &AppState) {
             Span::raw(format!("{done} replaced")),
             Span::raw("    "),
             Span::styled("✗ ", Style::default().fg(Color::Red)),
-            Span::raw(format!("{failed} failed")),
+            Span::raw(format!("{} failed", failures.len())),
             Span::raw("    "),
             Span::styled("· ", Style::default().fg(Color::DarkGray)),
-            Span::raw(format!("{skipped} skipped")),
+            Span::raw(format!("{} skipped", skips.len())),
         ]),
         Line::from(""),
     ];
+
+    if !failures.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Failures:",
+            Style::default().fg(Color::Red).bold(),
+        )));
+        for app in &failures {
+            let err = match &app.status {
+                JobStatus::Failed(e) => e.clone(),
+                _ => String::new(),
+            };
+            lines.push(Line::from(vec![
+                Span::styled("  ✗ ", Style::default().fg(Color::Red)),
+                Span::styled(app.display_name.clone(), Style::default().fg(Color::White).bold()),
+            ]));
+            lines.push(Line::from(vec![
+                Span::raw("      "),
+                Span::styled(err, Style::default().fg(Color::Red)),
+            ]));
+            if let Some(d) = &app.status_detail {
+                lines.push(Line::from(vec![
+                    Span::raw("      "),
+                    Span::styled(d.clone(), Style::default().fg(Color::DarkGray)),
+                ]));
+            }
+        }
+        lines.push(Line::from(""));
+    }
+
+    if !skips.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Skipped:",
+            Style::default().fg(Color::DarkGray).bold(),
+        )));
+        for app in &skips {
+            let why = match &app.status {
+                JobStatus::Skipped(e) => e.clone(),
+                _ => String::new(),
+            };
+            lines.push(Line::from(vec![
+                Span::styled("  · ", Style::default().fg(Color::DarkGray)),
+                Span::styled(app.display_name.clone(), Style::default().fg(Color::White)),
+                Span::styled(format!(" — {why}"), Style::default().fg(Color::DarkGray)),
+            ]));
+            if let Some(d) = &app.status_detail {
+                lines.push(Line::from(vec![
+                    Span::raw("      "),
+                    Span::styled(d.clone(), Style::default().fg(Color::DarkGray)),
+                ]));
+            }
+        }
+        lines.push(Line::from(""));
+    }
+
     if let Some(p) = &state.backup_archive {
         lines.push(Line::from(vec![
             Span::styled("Backup: ", Style::default().fg(Color::DarkGray)),
@@ -558,13 +682,20 @@ fn render_done_modal(f: &mut Frame, area: Rect, state: &AppState) {
         Span::styled(" [r] ", Style::default().fg(Color::Black).bg(Color::Cyan).bold()),
         Span::raw(" rescan   "),
         Span::styled(" [q] ", Style::default().fg(Color::Black).bg(Color::White).bold()),
-        Span::raw(" quit"),
+        Span::raw(" quit   "),
+        Span::styled(" [p] ", Style::default().fg(Color::Black).bg(Color::Yellow).bold()),
+        Span::raw(" unpin output"),
     ]));
 
+    let border_color = if !failures.is_empty() {
+        Color::Yellow
+    } else {
+        Color::Green
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
-        .border_style(Style::default().fg(Color::Green))
+        .border_style(Style::default().fg(border_color))
         .title(" Done ");
     let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
     f.render_widget(para, popup);
@@ -598,6 +729,33 @@ fn render_details_modal(f: &mut Frame, area: Rect, state: &AppState) {
     };
     lines.push(label("Bundle ID:", app.bundle_id.as_deref().unwrap_or("(none)")));
     lines.push(label("Version:", app.version.as_deref().unwrap_or("(none)")));
+
+    // Show the full status (especially useful for long failure messages that
+    // got truncated in the table).
+    let (status_label, status_color) = match &app.status {
+        JobStatus::Idle => (None, Color::DarkGray),
+        JobStatus::Queued => (Some("queued".to_string()), Color::DarkGray),
+        JobStatus::BackingUp => (Some("backing up settings".into()), Color::Yellow),
+        JobStatus::Quitting => (Some("quitting app".into()), Color::Yellow),
+        JobStatus::Trashing => (Some("moving to Trash".into()), Color::Yellow),
+        JobStatus::Installing => (Some("brew install".into()), Color::Yellow),
+        JobStatus::Done => (Some("done".into()), Color::Green),
+        JobStatus::Failed(e) => (Some(format!("FAILED: {e}")), Color::Red),
+        JobStatus::Skipped(e) => (Some(format!("skipped: {e}")), Color::DarkGray),
+    };
+    if let Some(s) = status_label {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("  Status:        ", Style::default().fg(Color::DarkGray)),
+            Span::styled(s, Style::default().fg(status_color).bold()),
+        ]));
+        if let Some(d) = &app.status_detail {
+            lines.push(Line::from(vec![
+                Span::styled("  Detail:        ", Style::default().fg(Color::DarkGray)),
+                Span::styled(d.clone(), Style::default().fg(Color::White)),
+            ]));
+        }
+    }
     lines.push(Line::from(""));
 
     let matches: Vec<&MatchInfo> = match &app.brew {
@@ -841,6 +999,7 @@ fn render_help_modal(f: &mut Frame, area: Rect) {
         Line::from("  b              toggle backup option"),
         Line::from("  z              toggle zip-backups option"),
         Line::from("  o              toggle live brew install output panel"),
+        Line::from("  p              unpin output panel from a failed job"),
         Line::from("  g              GO — start replacing selected apps"),
         Line::from("  d              show full details for the highlighted app"),
         Line::from("  r              re-scan apps"),

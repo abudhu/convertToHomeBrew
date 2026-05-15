@@ -30,6 +30,17 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent) -> EventOutcome {
         return EventOutcome::Continue;
     }
 
+    if state.chooser.is_some() {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => state.close_chooser(),
+            KeyCode::Down | KeyCode::Char('j') => state.chooser_move(1),
+            KeyCode::Up | KeyCode::Char('k') => state.chooser_move(-1),
+            KeyCode::Enter | KeyCode::Char(' ') => state.chooser_confirm(),
+            _ => {}
+        }
+        return EventOutcome::Continue;
+    }
+
     if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c')) {
         return EventOutcome::Quit;
     }
@@ -55,7 +66,9 @@ pub fn handle_key(state: &mut AppState, key: KeyEvent) -> EventOutcome {
                     }
                 }
                 KeyCode::End | KeyCode::Char('G') => state.jump_to(JumpTarget::Bottom),
-                KeyCode::Char(' ') | KeyCode::Enter => state.toggle_selection(),
+                KeyCode::Char(' ') => state.toggle_selection(),
+                KeyCode::Enter | KeyCode::Right => state.activate_current(),
+                KeyCode::Char('c') => state.clear_current_pick(),
                 KeyCode::Char('a') => state.select_all(),
                 KeyCode::Char('n') => state.select_none(),
                 KeyCode::Char('f') => state.toggle_filter(),

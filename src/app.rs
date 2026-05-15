@@ -51,10 +51,21 @@ pub struct MatchInfo {
 
 #[derive(Debug, Clone)]
 pub enum BrewMatch {
+    /// Single, unambiguous match found automatically.
     Available(MatchInfo),
-    Multiple(Vec<MatchInfo>),
-    Conflicting(Vec<MatchInfo>),
+    /// Already installed via Homebrew.
     AlreadyManaged(MatchInfo),
+    /// Multiple candidate casks; user must pick one via the chooser modal.
+    /// Includes both "plausible" matches and any "conflicting" (wrong-bundle-ID)
+    /// candidates so the user can see everything that was ruled out and why.
+    NeedsChoice(Vec<MatchInfo>),
+    /// User opened the chooser and explicitly picked a cask. `rejected` is the
+    /// list of other candidates we presented but they didn't choose.
+    UserPicked {
+        chosen: MatchInfo,
+        rejected: Vec<MatchInfo>,
+    },
+    /// No matches at all.
     NotInBrew,
 }
 
@@ -88,28 +99,69 @@ impl AppEntry {
         match &self.brew {
             BrewMatch::Available(m) => Some(m.token.as_str()),
             BrewMatch::AlreadyManaged(m) => Some(m.token.as_str()),
-            BrewMatch::Multiple(_) | BrewMatch::Conflicting(_) | BrewMatch::NotInBrew => None,
+            BrewMatch::UserPicked { chosen, .. } => Some(chosen.token.as_str()),
+            BrewMatch::NeedsChoice(_) | BrewMatch::NotInBrew => None,
         }
     }
 
     /// True if user can select this app for replacement without warnings.
-    /// Conflicting matches are intentionally NOT replaceable.
+    /// Conflicting matches and unresolved choices are NOT replaceable.
     pub fn replaceable(&self) -> bool {
         match &self.brew {
             BrewMatch::Available(m) => !matches!(m.confidence, Confidence::Conflicting),
+            BrewMatch::UserPicked { chosen, .. } => {
+                !matches!(chosen.confidence, Confidence::Conflicting)
+            }
             _ => false,
         }
+    }
+
+    /// True if this app has multiple candidates and needs the user to pick one
+    /// before it can be selected for replacement.
+    pub fn needs_choice(&self) -> bool {
+        matches!(self.brew, BrewMatch::NeedsChoice(_))
     }
 
     /// True if this match needs explicit user confirmation due to lower confidence.
     #[allow(dead_code)]
     pub fn needs_review(&self) -> bool {
         match &self.brew {
-            BrewMatch::Available(m) => matches!(
+            BrewMatch::Available(m) | BrewMatch::UserPicked { chosen: m, .. } => matches!(
                 m.confidence,
                 Confidence::Likely | Confidence::Unverified
             ),
             _ => false,
+        }
+    }
+
+    /// Resolve a chooser pick into a UserPicked variant. Returns false if the
+    /// app isn't in NeedsChoice state or the token isn't among the candidates.
+    pub fn pick_candidate(&mut self, token: &str) -> bool {
+        let candidates = match &self.brew {
+            BrewMatch::NeedsChoice(c) => c.clone(),
+            _ => return false,
+        };
+        let Some(chosen) = candidates.iter().find(|m| m.token == token).cloned() else {
+            return false;
+        };
+        if matches!(chosen.confidence, Confidence::Conflicting) {
+            return false;
+        }
+        let rejected: Vec<MatchInfo> = candidates
+            .into_iter()
+            .filter(|m| m.token != token)
+            .collect();
+        self.brew = BrewMatch::UserPicked { chosen, rejected };
+        true
+    }
+
+    /// Revert a user pick back to NeedsChoice.
+    pub fn clear_pick(&mut self) {
+        if let BrewMatch::UserPicked { chosen, rejected } = &self.brew {
+            let mut all = vec![chosen.clone()];
+            all.extend(rejected.clone());
+            self.selected = false;
+            self.brew = BrewMatch::NeedsChoice(all);
         }
     }
 }
@@ -159,6 +211,12 @@ pub enum WorkerMessage {
 
 const OUTPUT_RING_CAPACITY: usize = 400;
 
+#[derive(Debug, Clone)]
+pub struct ChooserState {
+    pub app_index: usize,
+    pub cursor: usize,
+}
+
 pub struct AppState {
     pub screen: Screen,
     pub apps: Vec<AppEntry>,
@@ -170,6 +228,8 @@ pub struct AppState {
     pub error: Option<String>,
     pub help_visible: bool,
     pub details_visible: bool,
+    /// When `Some(app_index)`, the chooser modal is open for that app.
+    pub chooser: Option<ChooserState>,
     pub backup_archive: Option<PathBuf>,
     pub running_index: Option<usize>,
     pub output_lines: VecDeque<(usize, String)>,
@@ -190,6 +250,7 @@ impl AppState {
             error: None,
             help_visible: false,
             details_visible: false,
+            chooser: None,
             backup_archive: None,
             running_index: None,
             output_lines: VecDeque::with_capacity(OUTPUT_RING_CAPACITY),
@@ -278,7 +339,7 @@ impl AppState {
             .iter()
             .enumerate()
             .filter(|(_, a)| match self.filter {
-                Filter::Replaceable => a.replaceable() || a.selected,
+                Filter::Replaceable => a.replaceable() || a.needs_choice() || a.selected,
                 Filter::All => true,
             })
             .map(|(i, _)| i)
@@ -316,9 +377,96 @@ impl AppState {
 
     pub fn toggle_selection(&mut self) {
         if let Some(i) = self.current_app_index() {
+            // Opening the chooser is handled by activate_current; here we just
+            // toggle selection on rows that are already replaceable.
             if let Some(app) = self.apps.get_mut(i) {
                 if app.replaceable() {
                     app.selected = !app.selected;
+                }
+            }
+        }
+    }
+
+    /// Called when the user presses Enter or → on a row. If the row needs a
+    /// choice, opens the chooser; otherwise toggles selection.
+    pub fn activate_current(&mut self) {
+        let Some(i) = self.current_app_index() else {
+            return;
+        };
+        let needs_choice = self
+            .apps
+            .get(i)
+            .map(|a| a.needs_choice())
+            .unwrap_or(false);
+        if needs_choice {
+            self.open_chooser(i);
+        } else {
+            self.toggle_selection();
+        }
+    }
+
+    pub fn open_chooser(&mut self, app_index: usize) {
+        if !matches!(self.apps.get(app_index).map(|a| &a.brew), Some(BrewMatch::NeedsChoice(_))) {
+            return;
+        }
+        self.chooser = Some(ChooserState {
+            app_index,
+            cursor: 0,
+        });
+    }
+
+    pub fn close_chooser(&mut self) {
+        self.chooser = None;
+    }
+
+    pub fn chooser_move(&mut self, delta: i32) {
+        let Some(state) = self.chooser.as_mut() else {
+            return;
+        };
+        let candidates = match self.apps.get(state.app_index).map(|a| &a.brew) {
+            Some(BrewMatch::NeedsChoice(c)) => c,
+            _ => return,
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let len = candidates.len() as i32;
+        let cur = state.cursor as i32;
+        state.cursor = ((cur + delta).rem_euclid(len)) as usize;
+    }
+
+    pub fn chooser_confirm(&mut self) {
+        let Some(state) = self.chooser.clone() else {
+            return;
+        };
+        let token = match self.apps.get(state.app_index).map(|a| &a.brew) {
+            Some(BrewMatch::NeedsChoice(c)) => c.get(state.cursor).map(|m| m.token.clone()),
+            _ => None,
+        };
+        let Some(token) = token else { return };
+        if let Some(app) = self.apps.get_mut(state.app_index) {
+            if app.pick_candidate(&token) {
+                app.selected = true;
+                self.status_message = format!(
+                    "Picked {} for {}",
+                    token, app.display_name
+                );
+            } else {
+                self.status_message =
+                    "That candidate is marked as conflicting (wrong cask) — pick a different one.".into();
+                return;
+            }
+        }
+        self.chooser = None;
+    }
+
+    pub fn clear_current_pick(&mut self) {
+        if let Some(i) = self.current_app_index() {
+            if let Some(app) = self.apps.get_mut(i) {
+                if matches!(app.brew, BrewMatch::UserPicked { .. }) {
+                    app.clear_pick();
+                    self.status_message =
+                        format!("Cleared pick for {}", app.display_name);
                 }
             }
         }
@@ -456,7 +604,7 @@ fn load_apps(tx: Sender<WorkerMessage>) {
                         &alts,
                     ));
                 } else {
-                    brew = BrewMatch::Multiple(
+                    brew = BrewMatch::NeedsChoice(
                         tokens
                             .iter()
                             .map(|t| make_match(&index, t, Confidence::Verified, &[]))
@@ -502,11 +650,9 @@ fn load_apps(tx: Sender<WorkerMessage>) {
                         .cloned()
                         .collect();
 
-                    brew = if plausible.is_empty() {
-                        BrewMatch::Conflicting(scored)
-                    } else if plausible.len() == 1 {
+                    brew = if plausible.len() == 1 {
                         BrewMatch::Available(plausible.into_iter().next().unwrap())
-                    } else {
+                    } else if plausible.len() > 1 {
                         let plausible_tokens: Vec<String> =
                             plausible.iter().map(|m| m.token.clone()).collect();
                         if let Some((primary, alts)) = pick_canonical(&plausible_tokens) {
@@ -520,8 +666,12 @@ fn load_apps(tx: Sender<WorkerMessage>) {
                                 ..primary_info
                             })
                         } else {
-                            BrewMatch::Multiple(plausible)
+                            // Multiple plausible candidates → user picks
+                            BrewMatch::NeedsChoice(scored)
                         }
+                    } else {
+                        // Only conflicting candidates → still let user inspect them
+                        BrewMatch::NeedsChoice(scored)
                     };
                 }
             }
@@ -549,10 +699,15 @@ fn load_apps(tx: Sender<WorkerMessage>) {
                 Confidence::Unverified => 2,
                 Confidence::Conflicting => 3,
             },
-            BrewMatch::Multiple(_) => 4,
-            BrewMatch::Conflicting(_) => 5,
-            BrewMatch::AlreadyManaged(_) => 6,
-            BrewMatch::NotInBrew => 7,
+            BrewMatch::UserPicked { chosen, .. } => match chosen.confidence {
+                Confidence::Verified => 0,
+                Confidence::Likely => 1,
+                Confidence::Unverified => 2,
+                Confidence::Conflicting => 3,
+            },
+            BrewMatch::NeedsChoice(_) => 4,
+            BrewMatch::AlreadyManaged(_) => 5,
+            BrewMatch::NotInBrew => 6,
         };
         order(a)
             .cmp(&order(b))
@@ -653,6 +808,97 @@ mod tests {
         // Both have @-suffix, no obvious canonical
         let tokens = vec!["foo@beta".to_string(), "foo@nightly".to_string()];
         assert_eq!(pick_canonical(&tokens), None);
+    }
+
+    fn synth_match(token: &str, conf: Confidence) -> MatchInfo {
+        MatchInfo {
+            token: token.to_string(),
+            confidence: conf,
+            display_name: Some(token.to_string()),
+            homepage: None,
+            desc: None,
+            cask_bundle_ids: vec![],
+            alternatives: vec![],
+        }
+    }
+
+    fn synth_app(brew: BrewMatch) -> AppEntry {
+        AppEntry {
+            path: std::path::PathBuf::from("/Applications/Test.app"),
+            display_name: "Test".into(),
+            bundle_id: Some("com.example.test".into()),
+            version: None,
+            brew,
+            selected: false,
+            status: JobStatus::Idle,
+            status_detail: None,
+        }
+    }
+
+    #[test]
+    fn needs_choice_starts_unselectable() {
+        let app = synth_app(BrewMatch::NeedsChoice(vec![
+            synth_match("foo", Confidence::Verified),
+            synth_match("bar", Confidence::Verified),
+        ]));
+        assert!(!app.replaceable());
+        assert!(app.needs_choice());
+        assert_eq!(app.cask_token(), None);
+    }
+
+    #[test]
+    fn pick_candidate_resolves_to_user_picked() {
+        let mut app = synth_app(BrewMatch::NeedsChoice(vec![
+            synth_match("foo", Confidence::Verified),
+            synth_match("bar", Confidence::Likely),
+        ]));
+        assert!(app.pick_candidate("bar"));
+        assert!(app.replaceable());
+        assert!(!app.needs_choice());
+        assert_eq!(app.cask_token(), Some("bar"));
+        match &app.brew {
+            BrewMatch::UserPicked { chosen, rejected } => {
+                assert_eq!(chosen.token, "bar");
+                assert_eq!(rejected.len(), 1);
+                assert_eq!(rejected[0].token, "foo");
+            }
+            _ => panic!("expected UserPicked"),
+        }
+    }
+
+    #[test]
+    fn pick_candidate_rejects_conflicting() {
+        let mut app = synth_app(BrewMatch::NeedsChoice(vec![
+            synth_match("good", Confidence::Verified),
+            synth_match("evil", Confidence::Conflicting),
+        ]));
+        assert!(!app.pick_candidate("evil"));
+        // Should still be in NeedsChoice state
+        assert!(app.needs_choice());
+    }
+
+    #[test]
+    fn pick_candidate_rejects_unknown_token() {
+        let mut app = synth_app(BrewMatch::NeedsChoice(vec![synth_match(
+            "foo",
+            Confidence::Verified,
+        )]));
+        assert!(!app.pick_candidate("nonexistent"));
+        assert!(app.needs_choice());
+    }
+
+    #[test]
+    fn clear_pick_returns_to_needs_choice() {
+        let mut app = synth_app(BrewMatch::NeedsChoice(vec![
+            synth_match("foo", Confidence::Verified),
+            synth_match("bar", Confidence::Likely),
+        ]));
+        assert!(app.pick_candidate("bar"));
+        app.selected = true;
+        app.clear_pick();
+        assert!(app.needs_choice());
+        assert!(!app.selected);
+        assert!(!app.replaceable());
     }
 }
 

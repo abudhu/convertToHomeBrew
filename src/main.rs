@@ -121,9 +121,8 @@ fn run_scan_only() -> Result<()> {
     let mut verified = 0usize;
     let mut likely = 0usize;
     let mut unverified = 0usize;
-    let mut conflicting = 0usize;
+    let mut needs_choice = 0usize;
     let mut managed = 0usize;
-    let mut multiple = 0usize;
     let mut none = 0usize;
 
     println!("\nApps in /Applications matched against Homebrew casks:\n");
@@ -147,7 +146,7 @@ fn run_scan_only() -> Result<()> {
                 } else if let Some((primary, alts)) = pick_canonical_scan(tokens) {
                     brew = BrewMatch::Available(make_scan_match(&index, &primary, Confidence::Verified, &alts));
                 } else {
-                    brew = BrewMatch::Multiple(
+                    brew = BrewMatch::NeedsChoice(
                         tokens.iter().map(|t| make_scan_match(&index, t, Confidence::Verified, &[])).collect(),
                     );
                 }
@@ -181,18 +180,18 @@ fn run_scan_only() -> Result<()> {
                         })
                         .collect();
                     let plausible: Vec<_> = scored.iter().filter(|m| m.confidence != Confidence::Conflicting).cloned().collect();
-                    brew = if plausible.is_empty() {
-                        BrewMatch::Conflicting(scored)
-                    } else if plausible.len() == 1 {
+                    brew = if plausible.len() == 1 {
                         BrewMatch::Available(plausible.into_iter().next().unwrap())
-                    } else {
+                    } else if plausible.len() > 1 {
                         let plausible_tokens: Vec<String> = plausible.iter().map(|m| m.token.clone()).collect();
                         if let Some((primary, alts)) = pick_canonical_scan(&plausible_tokens) {
                             let primary_info = plausible.iter().find(|m| m.token == primary).cloned().unwrap();
                             BrewMatch::Available(crate::app::MatchInfo { alternatives: alts, ..primary_info })
                         } else {
-                            BrewMatch::Multiple(plausible)
+                            BrewMatch::NeedsChoice(scored)
                         }
+                    } else {
+                        BrewMatch::NeedsChoice(scored)
                     };
                 }
             }
@@ -203,11 +202,11 @@ fn run_scan_only() -> Result<()> {
                 Confidence::Verified => verified += 1,
                 Confidence::Likely => likely += 1,
                 Confidence::Unverified => unverified += 1,
-                Confidence::Conflicting => conflicting += 1,
+                Confidence::Conflicting => needs_choice += 1,
             },
             BrewMatch::AlreadyManaged(_) => managed += 1,
-            BrewMatch::Multiple(_) => multiple += 1,
-            BrewMatch::Conflicting(_) => conflicting += 1,
+            BrewMatch::NeedsChoice(_) => needs_choice += 1,
+            BrewMatch::UserPicked { .. } => verified += 1,
             BrewMatch::NotInBrew => none += 1,
         }
 
@@ -216,16 +215,15 @@ fn run_scan_only() -> Result<()> {
     }
     rows.sort_by(|a, b| {
         let order = |m: &BrewMatch| match m {
-            BrewMatch::Available(mi) => match mi.confidence {
+            BrewMatch::Available(mi) | BrewMatch::UserPicked { chosen: mi, .. } => match mi.confidence {
                 Confidence::Verified => 0,
                 Confidence::Likely => 1,
                 Confidence::Unverified => 2,
                 Confidence::Conflicting => 3,
             },
-            BrewMatch::Multiple(_) => 4,
-            BrewMatch::Conflicting(_) => 5,
-            BrewMatch::AlreadyManaged(_) => 6,
-            BrewMatch::NotInBrew => 7,
+            BrewMatch::NeedsChoice(_) => 4,
+            BrewMatch::AlreadyManaged(_) => 5,
+            BrewMatch::NotInBrew => 6,
         };
         order(&a.2).cmp(&order(&b.2)).then_with(|| a.0.cmp(&b.0))
     });
@@ -246,22 +244,26 @@ fn run_scan_only() -> Result<()> {
                 };
                 format!("{icon} → brew install --cask {}{}", mi.token, alt)
             }
-            BrewMatch::AlreadyManaged(mi) => format!("⌂ already managed ({})", mi.token),
-            BrewMatch::Multiple(ms) => {
-                let toks: Vec<String> = ms.iter().map(|m| m.token.clone()).collect();
-                format!("? ambiguous: {}", toks.join(", "))
+            BrewMatch::UserPicked { chosen, .. } => {
+                format!("* picked   → brew install --cask {}", chosen.token)
             }
-            BrewMatch::Conflicting(ms) => format!(
-                "⚠ NOT replaceable: filename matches '{}' but bundle IDs disagree",
-                ms[0].token
-            ),
+            BrewMatch::AlreadyManaged(mi) => format!("⌂ already managed ({})", mi.token),
+            BrewMatch::NeedsChoice(ms) => {
+                let toks: Vec<String> = ms.iter().map(|m| m.token.clone()).collect();
+                let plausible = ms.iter().filter(|m| m.confidence != Confidence::Conflicting).count();
+                if plausible > 0 {
+                    format!("? choose: {}", toks.join(", "))
+                } else {
+                    format!("⚠ conflicting candidates: {}", toks.join(", "))
+                }
+            }
             BrewMatch::NotInBrew => "—".to_string(),
         };
         println!("  {:<35}  {:<35}  {}", trunc(name, 33), trunc(bid_show, 33), badge);
     }
     println!(
         "\nSummary: {verified} verified, {likely} likely, {unverified} unverified, \
-         {conflicting} conflicting (skipped), {multiple} ambiguous, {managed} already managed, \
+         {needs_choice} need user choice, {managed} already managed, \
          {none} not in brew (total {} apps)",
         rows.len()
     );

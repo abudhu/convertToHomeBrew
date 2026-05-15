@@ -58,10 +58,12 @@ cthb
 | `↑/↓` or `j/k` | Move cursor |
 | `PgUp/PgDn` | Jump 10 rows |
 | `Home/End` | Top / bottom |
-| `Space` or `Enter` | Toggle selection |
+| `Space` | Toggle selection (on already-resolved rows) |
+| `Enter` or `→` | On `[?]` rows: open chooser. On `[ ]/[x]` rows: toggle selection. |
+| `c` | Clear a previous chooser pick (returns the row to `[?]`) |
 | `a` / `n` | Select all / none |
 | `d` | Show full details for the highlighted app (cask homepage, description, bundle IDs) |
-| `f` | Toggle filter (replaceable only ↔ all) |
+| `f` | Toggle filter (replaceable + needs-choice ↔ all) |
 | `b` | Toggle prefs backup |
 | `z` | Toggle backup zipping |
 | `o` | Toggle live brew install output panel |
@@ -77,10 +79,18 @@ cthb
 | `✓ <token>` | **Verified** | Local app's bundle ID matches one extracted from the cask's uninstall/zap stanzas. Safe to replace. |
 | `≈ <token>` | **Likely** | No bundle-ID match, but the cask's homepage domain agrees with the app's vendor (e.g. `com.foo.*` ↔ `foo.com`). |
 | `? <token>` | **Unverified** | Filename matches; cask exposes no bundle IDs to verify. Sanity-check before replacing. |
-| `⚠ <token>` | **Conflicting** | Filename matches but the cask's bundle IDs disagree with the local app's. **Not auto-selectable** — almost certainly the wrong cask. |
+| `<token> *picked` | User chose this from a chooser modal |
+| `? N candidate(s)` | Multiple casks match — press `→` to open the chooser and pick one |
 | `⌂ <token>` | Already managed by Homebrew |
-| `? N matches` | Multiple casks match (skipped — install manually) |
 | `—` | Not in Homebrew |
+
+### Choosing among ambiguous matches
+
+Some apps map to multiple casks that aren't release-channel variants — e.g. an app named `Foo.app` from vendor A might share its filename with a cask that installs vendor B's `Foo.app`. The bundle-ID stage usually catches these and marks them as conflicting, but in cases where neither candidate has a bundle ID we trust, the row appears as `[?] App  ? 3 candidate(s) — press → to choose`.
+
+Press `→` (or `Enter`) to open a chooser modal listing every candidate cask with its description, homepage, and bundle IDs. Pick the one that matches your install. Conflicting candidates (where the cask's bundle IDs disagree with your app's) are shown for context but cannot be selected.
+
+After picking, the row becomes `[x] App  ✓ token *picked` and behaves like any other replaceable row. Press `c` on the row to clear the pick and re-choose.
 
 ### Why bundle-ID verification matters
 

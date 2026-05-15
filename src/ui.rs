@@ -8,7 +8,7 @@ use ratatui::{
     Frame,
 };
 
-use crate::app::{AppState, BrewMatch, Confidence, Filter, JobStatus, MatchInfo, Screen};
+use crate::app::{AppState, BrewMatch, ChooserState, Confidence, Filter, JobStatus, MatchInfo, Screen};
 
 pub fn render(f: &mut Frame, state: &AppState) {
     let area = f.area();
@@ -65,6 +65,9 @@ pub fn render(f: &mut Frame, state: &AppState) {
     }
     if state.details_visible {
         render_details_modal(f, area, state);
+    }
+    if let Some(chooser) = &state.chooser {
+        render_chooser_modal(f, area, state, chooser);
     }
 }
 
@@ -162,12 +165,14 @@ fn render_table(f: &mut Frame, area: Rect, state: &AppState) {
             let app = &state.apps[i];
             let check = if app.selected {
                 Span::styled("[x]", Style::default().fg(Color::Cyan).bold())
+            } else if app.needs_choice() {
+                Span::styled("[?]", Style::default().fg(Color::Yellow).bold())
             } else if app.replaceable() {
                 Span::styled("[ ]", Style::default().fg(Color::DarkGray))
             } else {
                 Span::styled(" - ", Style::default().fg(Color::DarkGray))
             };
-            let name_style = if app.replaceable() {
+            let name_style = if app.replaceable() || app.needs_choice() {
                 Style::default().fg(Color::White)
             } else {
                 Style::default().fg(Color::DarkGray)
@@ -176,18 +181,29 @@ fn render_table(f: &mut Frame, area: Rect, state: &AppState) {
 
             let brew_cell = match &app.brew {
                 BrewMatch::Available(m) => brew_badge(m, false),
+                BrewMatch::UserPicked { chosen, .. } => {
+                    let mut line = brew_badge(chosen, false);
+                    line.spans.push(Span::styled(
+                        " *picked",
+                        Style::default().fg(Color::Cyan),
+                    ));
+                    line
+                }
                 BrewMatch::AlreadyManaged(m) => Line::from(Span::styled(
                     format!("⌂ {}", m.token),
                     Style::default().fg(Color::Blue),
                 )),
-                BrewMatch::Multiple(ms) => Line::from(Span::styled(
-                    format!("? {} matches", ms.len()),
-                    Style::default().fg(Color::Yellow),
-                )),
-                BrewMatch::Conflicting(ms) => Line::from(Span::styled(
-                    format!("⚠ wrong cask ({})", ms[0].token),
-                    Style::default().fg(Color::Red).bold(),
-                )),
+                BrewMatch::NeedsChoice(ms) => {
+                    let plausible = ms.iter().filter(|m| m.confidence != Confidence::Conflicting).count();
+                    let total = ms.len();
+                    let text = if plausible > 0 {
+                        format!("? {plausible} candidate(s) — press → to choose")
+                    } else {
+                        format!("⚠ {total} match(es) but bundle IDs disagree — press → to inspect")
+                    };
+                    let color = if plausible > 0 { Color::Yellow } else { Color::Red };
+                    Line::from(Span::styled(text, Style::default().fg(color).bold()))
+                }
                 BrewMatch::NotInBrew => {
                     Line::from(Span::styled("—", Style::default().fg(Color::DarkGray)))
                 }
@@ -384,7 +400,7 @@ fn render_options(f: &mut Frame, area: Rect, state: &AppState) {
 fn render_status_bar(f: &mut Frame, area: Rect, state: &AppState) {
     let keys = match state.screen {
         Screen::Loading => " q quit ",
-        Screen::AppList => " ↑↓/jk move  Space select  a all  n none  d details  f filter  b backup  z zip  o output  g GO  r rescan  ? help  q quit ",
+        Screen::AppList => " ↑↓/jk move  Space sel  →/Enter choose  c clear  a all  n none  d details  f filter  b backup  z zip  o output  g GO  r rescan  ? help  q quit ",
         Screen::Confirm => " y/Enter confirm   n/Esc cancel ",
         Screen::Running => " (working — Ctrl+C to abort)   o toggle output panel ",
         Screen::Done => " r rescan   q quit ",
@@ -586,7 +602,12 @@ fn render_details_modal(f: &mut Frame, area: Rect, state: &AppState) {
 
     let matches: Vec<&MatchInfo> = match &app.brew {
         BrewMatch::Available(m) | BrewMatch::AlreadyManaged(m) => vec![m],
-        BrewMatch::Multiple(ms) | BrewMatch::Conflicting(ms) => ms.iter().collect(),
+        BrewMatch::UserPicked { chosen, rejected } => {
+            let mut v = vec![chosen];
+            v.extend(rejected.iter());
+            v
+        }
+        BrewMatch::NeedsChoice(ms) => ms.iter().collect(),
         BrewMatch::NotInBrew => vec![],
     };
 
@@ -597,13 +618,13 @@ fn render_details_modal(f: &mut Frame, area: Rect, state: &AppState) {
         )));
     } else {
         let header = match &app.brew {
-            BrewMatch::Conflicting(_) => Span::styled(
-                "  ⚠ Filename matches but bundle IDs disagree — install manually if you're sure.",
-                Style::default().fg(Color::Red).bold(),
-            ),
-            BrewMatch::Multiple(_) => Span::styled(
-                "  Multiple casks match. Pick one and install manually:",
+            BrewMatch::NeedsChoice(_) => Span::styled(
+                "  Press → on this row to open the chooser and pick a cask.",
                 Style::default().fg(Color::Yellow).bold(),
+            ),
+            BrewMatch::UserPicked { .. } => Span::styled(
+                "  You picked this cask. Press 'c' on the row to clear and re-choose.",
+                Style::default().fg(Color::Cyan).bold(),
             ),
             _ => Span::styled(
                 "  Cask details:",
@@ -675,6 +696,134 @@ fn render_details_modal(f: &mut Frame, area: Rect, state: &AppState) {
     f.render_widget(para, popup);
 }
 
+fn render_chooser_modal(f: &mut Frame, area: Rect, state: &AppState, chooser: &ChooserState) {
+    let popup = centered_rect(80, 75, area);
+    f.render_widget(Clear, popup);
+
+    let Some(app) = state.apps.get(chooser.app_index) else {
+        return;
+    };
+    let candidates: &[MatchInfo] = match &app.brew {
+        BrewMatch::NeedsChoice(c) => c,
+        _ => return,
+    };
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "Choose a cask for ",
+                Style::default().fg(Color::White).bold(),
+            ),
+            Span::styled(
+                app.display_name.clone(),
+                Style::default().fg(Color::Cyan).bold(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  path:      ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                app.path.display().to_string(),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  bundle ID: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                app.bundle_id.clone().unwrap_or_else(|| "(none)".into()),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  version:   ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                app.version.clone().unwrap_or_else(|| "(none)".into()),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Candidates:",
+            Style::default().fg(Color::Cyan).bold(),
+        )),
+        Line::from(""),
+    ];
+
+    for (i, m) in candidates.iter().enumerate() {
+        let is_cursor = i == chooser.cursor;
+        let (icon, color, label) = match m.confidence {
+            Confidence::Verified => ("✓", Color::Green, "verified"),
+            Confidence::Likely => ("≈", Color::Green, "likely (vendor domain)"),
+            Confidence::Unverified => ("?", Color::Yellow, "unverified (no bundle IDs)"),
+            Confidence::Conflicting => ("⚠", Color::Red, "conflicting (NOT pickable)"),
+        };
+        let cursor_marker = if is_cursor {
+            Span::styled("▶ ", Style::default().fg(Color::Cyan).bold())
+        } else {
+            Span::raw("  ")
+        };
+        let token_style = if is_cursor {
+            Style::default()
+                .fg(color)
+                .bg(Color::Rgb(40, 40, 70))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(color).bold()
+        };
+        lines.push(Line::from(vec![
+            cursor_marker,
+            Span::styled(format!("{icon} "), Style::default().fg(color).bold()),
+            Span::styled(m.token.clone(), token_style),
+            Span::styled(
+                format!("  ({label})"),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+        if let Some(d) = &m.display_name {
+            lines.push(detail_line("name:", d));
+        }
+        if let Some(d) = &m.desc {
+            lines.push(detail_line("desc:", d));
+        }
+        if let Some(h) = &m.homepage {
+            lines.push(detail_line("home:", h));
+        }
+        if !m.cask_bundle_ids.is_empty() {
+            lines.push(detail_line(
+                "bundles:",
+                &m.cask_bundle_ids.join(", "),
+            ));
+        }
+        lines.push(Line::from(""));
+    }
+
+    lines.push(Line::from(vec![
+        Span::styled(" [↑↓/jk] ", Style::default().fg(Color::Black).bg(Color::White).bold()),
+        Span::raw(" move   "),
+        Span::styled(" [Enter] ", Style::default().fg(Color::Black).bg(Color::Green).bold()),
+        Span::raw(" pick   "),
+        Span::styled(" [Esc] ", Style::default().fg(Color::Black).bg(Color::Red).bold()),
+        Span::raw(" cancel"),
+    ]));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(" Choose cask ");
+    let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
+    f.render_widget(para, popup);
+}
+
+fn detail_line(key: &str, val: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!("      {key:<9}"),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled(val.to_string(), Style::default().fg(Color::White)),
+    ])
+}
+
 fn render_help_modal(f: &mut Frame, area: Rect) {
     let popup = centered_rect(60, 60, area);
     f.render_widget(Clear, popup);
@@ -684,7 +833,9 @@ fn render_help_modal(f: &mut Frame, area: Rect) {
         Line::from("  ↑/↓ or j/k     move cursor"),
         Line::from("  PgUp/PgDn      page"),
         Line::from("  Home/End       jump to top/bottom"),
-        Line::from("  Space / Enter  toggle selection"),
+        Line::from("  Space          toggle selection (on already-resolved rows)"),
+        Line::from("  Enter / →      open chooser on [?] rows; toggle on [ ]/[x]"),
+        Line::from("  c              clear a previous chooser pick"),
         Line::from("  a / n          select all / none (replaceable apps)"),
         Line::from("  f              toggle filter (replaceable / all)"),
         Line::from("  b              toggle backup option"),

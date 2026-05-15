@@ -1,0 +1,496 @@
+use ratatui::{
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{
+        Block, BorderType, Borders, Cell, Clear, Gauge, Paragraph, Row, Table, Wrap,
+    },
+    Frame,
+};
+
+use crate::app::{AppState, BrewMatch, Filter, JobStatus, Screen};
+
+pub fn render(f: &mut Frame, state: &AppState) {
+    let area = f.area();
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(4),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    render_header(f, chunks[0], state);
+
+    match state.screen {
+        Screen::Loading => render_loading(f, chunks[1], state),
+        Screen::AppList | Screen::Confirm | Screen::Running | Screen::Done => {
+            render_table(f, chunks[1], state)
+        }
+    }
+
+    render_options(f, chunks[2], state);
+    render_status_bar(f, chunks[3], state);
+
+    if state.screen == Screen::Confirm {
+        render_confirm_modal(f, area, state);
+    }
+    if state.screen == Screen::Done {
+        render_done_modal(f, area, state);
+    }
+    if state.help_visible {
+        render_help_modal(f, area);
+    }
+}
+
+fn render_header(f: &mut Frame, area: Rect, state: &AppState) {
+    let title = match state.screen {
+        Screen::Loading => "Loading…",
+        Screen::AppList => "Apps",
+        Screen::Confirm => "Confirm",
+        Screen::Running => "Running",
+        Screen::Done => "Done",
+    };
+    let total = state.apps.len();
+    let replaceable = state.apps.iter().filter(|a| a.replaceable()).count();
+    let selected = state.selected_count();
+
+    let line = Line::from(vec![
+        Span::styled(
+            "  convertToHomeBrew  ",
+            Style::default().fg(Color::Black).bg(Color::Cyan).bold(),
+        ),
+        Span::raw("  "),
+        Span::styled(title, Style::default().fg(Color::White).bold()),
+        Span::raw("   "),
+        Span::styled(format!("{total} apps"), Style::default().fg(Color::DarkGray)),
+        Span::raw("  · "),
+        Span::styled(
+            format!("{replaceable} brewable"),
+            Style::default().fg(Color::Green),
+        ),
+        Span::raw("  · "),
+        Span::styled(
+            format!("{selected} selected"),
+            Style::default().fg(Color::Yellow),
+        ),
+    ]);
+
+    let block = Block::default()
+        .borders(Borders::BOTTOM)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let para = Paragraph::new(line).block(block);
+    f.render_widget(para, area);
+}
+
+fn render_loading(f: &mut Frame, area: Rect, state: &AppState) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(" Initialising ");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let mut lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            "🍺  Preparing migration…",
+            Style::default().fg(Color::Cyan).bold(),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            &state.loading_message,
+            Style::default().fg(Color::White),
+        )),
+    ];
+    if let Some(err) = &state.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            err.clone(),
+            Style::default().fg(Color::Red),
+        )));
+    }
+    let para = Paragraph::new(lines).alignment(Alignment::Center);
+    f.render_widget(para, inner);
+}
+
+fn render_table(f: &mut Frame, area: Rect, state: &AppState) {
+    let visible = state.visible_indices();
+
+    let header_cells = ["", "App", "Version", "Brew", "Status"]
+        .iter()
+        .map(|h| {
+            Cell::from(*h).style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::DarkGray)
+                    .add_modifier(Modifier::BOLD),
+            )
+        });
+    let header = Row::new(header_cells).height(1);
+
+    let rows: Vec<Row> = visible
+        .iter()
+        .map(|&i| {
+            let app = &state.apps[i];
+            let check = if app.selected {
+                Span::styled("[x]", Style::default().fg(Color::Cyan).bold())
+            } else if app.replaceable() {
+                Span::styled("[ ]", Style::default().fg(Color::DarkGray))
+            } else {
+                Span::styled(" - ", Style::default().fg(Color::DarkGray))
+            };
+            let name_style = if app.replaceable() {
+                Style::default().fg(Color::White)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            let version = app.version.clone().unwrap_or_default();
+
+            let brew_cell = match &app.brew {
+                BrewMatch::Available(t) => Span::styled(
+                    format!("✓ {t}"),
+                    Style::default().fg(Color::Green).bold(),
+                ),
+                BrewMatch::AlreadyManaged(t) => Span::styled(
+                    format!("⌂ {t}"),
+                    Style::default().fg(Color::Blue),
+                ),
+                BrewMatch::Multiple(toks) => Span::styled(
+                    format!("? {} matches", toks.len()),
+                    Style::default().fg(Color::Yellow),
+                ),
+                BrewMatch::NotInBrew => {
+                    Span::styled("—", Style::default().fg(Color::DarkGray))
+                }
+            };
+
+            let status = render_job_status(&app.status, app.status_detail.as_deref());
+
+            Row::new(vec![
+                Cell::from(check),
+                Cell::from(Span::styled(app.display_name.clone(), name_style)),
+                Cell::from(Span::styled(version, Style::default().fg(Color::DarkGray))),
+                Cell::from(brew_cell),
+                Cell::from(status),
+            ])
+            .height(1)
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Length(3),
+        Constraint::Percentage(35),
+        Constraint::Length(10),
+        Constraint::Percentage(25),
+        Constraint::Percentage(40),
+    ];
+
+    let title = match state.filter {
+        Filter::Replaceable => " Apps  (filter: replaceable)  press [f] to show all ",
+        Filter::All => " Apps  (filter: all)  press [f] to show only replaceable ",
+    };
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .title(title),
+        )
+        .row_highlight_style(
+            Style::default()
+                .bg(Color::Rgb(40, 40, 70))
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("▶ ");
+
+    let mut ts = state.table_state.clone();
+    f.render_stateful_widget(table, area, &mut ts);
+}
+
+fn render_job_status(status: &JobStatus, detail: Option<&str>) -> Line<'static> {
+    let (icon, text, color) = match status {
+        JobStatus::Idle => ("", "".to_string(), Color::DarkGray),
+        JobStatus::Queued => ("⏳", "queued".to_string(), Color::DarkGray),
+        JobStatus::BackingUp => ("💾", "backing up settings".to_string(), Color::Yellow),
+        JobStatus::Quitting => ("◐", "quitting app".to_string(), Color::Yellow),
+        JobStatus::Trashing => ("🗑", "moving to Trash".to_string(), Color::Yellow),
+        JobStatus::Installing => ("⬇", "brew install".to_string(), Color::Yellow),
+        JobStatus::Done => ("✓", "done".to_string(), Color::Green),
+        JobStatus::Failed(e) => ("✗", format!("failed: {e}"), Color::Red),
+        JobStatus::Skipped(e) => ("·", format!("skipped: {e}"), Color::DarkGray),
+    };
+    let mut spans = Vec::new();
+    if !icon.is_empty() {
+        spans.push(Span::styled(format!("{icon} "), Style::default().fg(color)));
+    }
+    spans.push(Span::styled(text, Style::default().fg(color)));
+    if let Some(d) = detail {
+        if !d.is_empty() {
+            spans.push(Span::styled(
+                format!(" ({d})"),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+    }
+    Line::from(spans)
+}
+
+fn render_options(f: &mut Frame, area: Rect, state: &AppState) {
+    let on = Style::default().fg(Color::Green).bold();
+    let off = Style::default().fg(Color::DarkGray);
+    let label = |b: bool, txt: &str| {
+        if b {
+            Span::styled(format!("[✓] {txt}"), on)
+        } else {
+            Span::styled(format!("[ ] {txt}"), off)
+        }
+    };
+
+    let l1 = Line::from(vec![
+        Span::styled(" Options:  ", Style::default().fg(Color::White).bold()),
+        label(state.options.backup, "Backup ~/Library prefs (b)"),
+        Span::raw("    "),
+        label(state.options.zip_backups, "Zip backups into one archive (z)"),
+    ]);
+    let l2 = Line::from(vec![
+        Span::styled(" Filter:   ", Style::default().fg(Color::White).bold()),
+        Span::styled(
+            match state.filter {
+                Filter::Replaceable => "showing replaceable only",
+                Filter::All => "showing all apps",
+            },
+            Style::default().fg(Color::Cyan),
+        ),
+        Span::raw("    "),
+        Span::styled("(f) toggle", Style::default().fg(Color::DarkGray)),
+    ]);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(" Settings ");
+    let para = Paragraph::new(vec![l1, l2]).block(block);
+    f.render_widget(para, area);
+}
+
+fn render_status_bar(f: &mut Frame, area: Rect, state: &AppState) {
+    let keys = match state.screen {
+        Screen::Loading => " q quit ",
+        Screen::AppList => " ↑↓/jk move  Space select  a all  n none  f filter  b backup  z zip  g GO  r rescan  ? help  q quit ",
+        Screen::Confirm => " y/Enter confirm   n/Esc cancel ",
+        Screen::Running => " (working — Ctrl+C to abort) ",
+        Screen::Done => " r rescan   q quit ",
+    };
+    let msg = if !state.status_message.is_empty() {
+        format!("  {}", state.status_message)
+    } else {
+        String::new()
+    };
+    let line = Line::from(vec![
+        Span::styled(
+            keys,
+            Style::default().fg(Color::Black).bg(Color::White).bold(),
+        ),
+        Span::styled(msg, Style::default().fg(Color::Yellow)),
+    ]);
+    f.render_widget(Paragraph::new(line), area);
+}
+
+fn render_confirm_modal(f: &mut Frame, area: Rect, state: &AppState) {
+    let popup = centered_rect(70, 60, area);
+    f.render_widget(Clear, popup);
+    let selected: Vec<&crate::app::AppEntry> =
+        state.apps.iter().filter(|a| a.selected).collect();
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Ready to migrate the following apps to Homebrew:",
+            Style::default().fg(Color::White).bold(),
+        )),
+        Line::from(""),
+    ];
+    for a in &selected {
+        if let Some(t) = a.cask_token() {
+            lines.push(Line::from(vec![
+                Span::styled("  • ", Style::default().fg(Color::Cyan)),
+                Span::styled(a.display_name.clone(), Style::default().fg(Color::White).bold()),
+                Span::raw("  →  "),
+                Span::styled(format!("brew install --cask {t}"), Style::default().fg(Color::Green)),
+            ]));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled("Backup prefs:    ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            if state.options.backup { "yes" } else { "no" },
+            Style::default().fg(if state.options.backup { Color::Green } else { Color::Red }),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Zip backups:     ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            if state.options.zip_backups { "yes" } else { "no" },
+            Style::default().fg(if state.options.zip_backups { Color::Green } else { Color::Red }),
+        ),
+    ]));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Settings in ~/Library will NOT be deleted; only the .app bundle is trashed.",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(" [y/Enter] ", Style::default().fg(Color::Black).bg(Color::Green).bold()),
+        Span::raw(" go    "),
+        Span::styled(" [n/Esc] ", Style::default().fg(Color::Black).bg(Color::Red).bold()),
+        Span::raw(" cancel"),
+    ]));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Confirm ");
+    let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
+    f.render_widget(para, popup);
+}
+
+fn render_done_modal(f: &mut Frame, area: Rect, state: &AppState) {
+    let popup = centered_rect(60, 35, area);
+    f.render_widget(Clear, popup);
+
+    let done = state
+        .apps
+        .iter()
+        .filter(|a| matches!(a.status, JobStatus::Done))
+        .count();
+    let failed = state
+        .apps
+        .iter()
+        .filter(|a| matches!(a.status, JobStatus::Failed(_)))
+        .count();
+    let skipped = state
+        .apps
+        .iter()
+        .filter(|a| matches!(a.status, JobStatus::Skipped(_)))
+        .count();
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Migration finished.",
+            Style::default().fg(Color::Green).bold(),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("✓ ", Style::default().fg(Color::Green)),
+            Span::raw(format!("{done} replaced")),
+            Span::raw("    "),
+            Span::styled("✗ ", Style::default().fg(Color::Red)),
+            Span::raw(format!("{failed} failed")),
+            Span::raw("    "),
+            Span::styled("· ", Style::default().fg(Color::DarkGray)),
+            Span::raw(format!("{skipped} skipped")),
+        ]),
+        Line::from(""),
+    ];
+    if let Some(p) = &state.backup_archive {
+        lines.push(Line::from(vec![
+            Span::styled("Backup: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(p.display().to_string(), Style::default().fg(Color::Cyan)),
+        ]));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "No backup archive (option was off or nothing to back up).",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Old apps are in your Trash. Empty it once you've verified.",
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(" [r] ", Style::default().fg(Color::Black).bg(Color::Cyan).bold()),
+        Span::raw(" rescan   "),
+        Span::styled(" [q] ", Style::default().fg(Color::Black).bg(Color::White).bold()),
+        Span::raw(" quit"),
+    ]));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(Color::Green))
+        .title(" Done ");
+    let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
+    f.render_widget(para, popup);
+}
+
+fn render_help_modal(f: &mut Frame, area: Rect) {
+    let popup = centered_rect(60, 60, area);
+    f.render_widget(Clear, popup);
+    let lines = vec![
+        Line::from(Span::styled("Keys", Style::default().bold().fg(Color::Cyan))),
+        Line::from(""),
+        Line::from("  ↑/↓ or j/k     move cursor"),
+        Line::from("  PgUp/PgDn      page"),
+        Line::from("  Home/End       jump to top/bottom"),
+        Line::from("  Space / Enter  toggle selection"),
+        Line::from("  a / n          select all / none (replaceable apps)"),
+        Line::from("  f              toggle filter (replaceable / all)"),
+        Line::from("  b              toggle backup option"),
+        Line::from("  z              toggle zip-backups option"),
+        Line::from("  g              GO — start replacing selected apps"),
+        Line::from("  r              re-scan apps"),
+        Line::from("  ?              this help"),
+        Line::from("  q / Esc        quit"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Press any key to close",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Help ");
+    let para = Paragraph::new(lines).block(block);
+    f.render_widget(para, popup);
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let popup_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(popup_layout[1])[1]
+}
+
+#[allow(dead_code)]
+fn _gauge_widget(label: &str, ratio: f64) -> Gauge<'_> {
+    Gauge::default()
+        .block(Block::default().borders(Borders::ALL).title(label.to_string()))
+        .gauge_style(Style::default().fg(Color::Cyan))
+        .ratio(ratio.clamp(0.0, 1.0))
+}
